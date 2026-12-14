@@ -258,6 +258,12 @@ fn edge_step(
 
 // ---------------------------------------------------------------- entry point
 
+/// Vertex ids, edge ids and the per-round edge positions are `u32` (they would wrap silently): true when `n`
+/// vertices and at most `nnz` edges still fit (`u32::MAX` itself is the "no head yet" sentinel).
+pub fn index_limits_ok(n: usize, nnz: usize) -> bool {
+    n < u32::MAX as usize && nnz < u32::MAX as usize
+}
+
 /// Optimise `emb` (`n x dim`, row-major) in place. `graph` is the fuzzy graph (`graph.n == n`), normally
 /// symmetric; a directed graph also works: every stored entry `(i, j)` is one edge (head `i`, tail `j`), used
 /// once, and both ends move, exactly as in umap-learn.
@@ -270,6 +276,7 @@ pub fn optimize_layout(emb: &mut [f32], n: usize, dim: usize, graph: &Csr, a: f3
     if params.n_epochs == 0 || n == 0 {
         return;
     }
+    assert!(index_limits_ok(n, graph.nnz()), "{n} vertices / {} graph entries exceed the u32 vertex and edge ids", graph.nnz());
     let edges = build_edges(graph, n, params.n_epochs, params.negative_sample_rate);
     match params.mode {
         Mode::Parallel => hogwild(emb, n, dim, edges, a, b, params),
