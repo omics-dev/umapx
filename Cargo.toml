@@ -8,3 +8,4 @@ repository = "https://github.com/omics-dev/umapx"
 publish = false
 
 [dependencies]
+rayon = "1"
