@@ -1,7 +1,7 @@
 //! One-call UMAP layout from precomputed kNN arrays: graph, a/b, init, SGD.
 
 use crate::curve::find_ab_params;
-use crate::graph::{fuzzy_simplicial_set, GraphError, GraphParams};
+use crate::graph::{fuzzy_simplicial_set, set_operations, GraphError, GraphParams};
 use crate::init::{rescale_init, try_spectral_init, InitError};
 use crate::sgd::{default_n_epochs, optimize_layout, Mode, SgdParams};
 use rand::{Rng, SeedableRng};
@@ -129,6 +129,8 @@ pub fn fit_timed(knn_idx: &[u32], knn_dist: &[f32], n: usize, k: usize, p: &Umap
         }
         _ => return Err(UmapError::BadInput("give both a and b, or neither".into())),
     };
+    // the eigensolvers need a symmetric matrix: a directed graph is unioned for the init only
+    let init_graph = (!p.graph.symmetrize && matches!(p.init, Init::Spectral)).then(|| set_operations(&graph, 1.0));
     let mut emb = match &p.init {
         Init::Given(v) => {
             if v.len() != n * dim {
@@ -137,7 +139,7 @@ pub fn fit_timed(knn_idx: &[u32], knn_dist: &[f32], n: usize, k: usize, p: &Umap
             v.clone()
         }
         Init::Random => random_init(n, dim, p.seed),
-        Init::Spectral => match try_spectral_init(&graph, dim, p.seed) {
+        Init::Spectral => match try_spectral_init(init_graph.as_ref().unwrap_or(&graph), dim, p.seed) {
             Ok(mut v) => {
                 rescale_init(&mut v, n, dim, p.seed, true);
                 v

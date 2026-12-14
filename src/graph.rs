@@ -18,11 +18,15 @@ pub struct GraphParams {
     pub bandwidth: f32,
     /// 1.0 = fuzzy union, 0.0 = fuzzy intersection.
     pub set_op_mix_ratio: f32,
+    /// `true` (default): combine the directed memberships with the set operation. `false`: return the
+    /// directed membership graph unchanged, like umap-learn's `apply_set_operations=False` (and umap-rs's
+    /// `symmetrize=false`); `set_op_mix_ratio` is then unused. See docs/graph_options.md.
+    pub symmetrize: bool,
 }
 
 impl Default for GraphParams {
     fn default() -> Self {
-        Self { local_connectivity: 1.0, bandwidth: 1.0, set_op_mix_ratio: 1.0 }
+        Self { local_connectivity: 1.0, bandwidth: 1.0, set_op_mix_ratio: 1.0, symmetrize: true }
     }
 }
 
@@ -165,10 +169,12 @@ pub fn fuzzy_simplicial_set(
         })
         .collect();
     let a = to_csr(n, rows);
-    let at = transpose(&a);
+    Ok(if params.symmetrize { set_operations(&a, params.set_op_mix_ratio) } else { a })
+}
 
-    // result = r * (A + A^T - A.*A^T) + (1 - r) * A.*A^T, merged row by row.
-    let r = params.set_op_mix_ratio;
+/// `r * (A + A^T - A.*A^T) + (1 - r) * A.*A^T` for a directed membership matrix `A` (symmetric result).
+pub fn set_operations(a: &Csr, r: f32) -> Csr {
+    let (n, at) = (a.n, transpose(a));
     let out_rows: Vec<Vec<(u32, f32)>> = (0..n)
         .into_par_iter()
         .map(|i| {
@@ -196,7 +202,7 @@ pub fn fuzzy_simplicial_set(
             out
         })
         .collect();
-    Ok(to_csr(n, out_rows))
+    to_csr(n, out_rows)
 }
 
 fn to_csr(n: usize, rows: Vec<Vec<(u32, f32)>>) -> Csr {

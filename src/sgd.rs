@@ -258,7 +258,9 @@ fn edge_step(
 
 // ---------------------------------------------------------------- entry point
 
-/// Optimise `emb` (`n x dim`, row-major) in place. `graph` is the symmetric fuzzy graph (`graph.n == n`).
+/// Optimise `emb` (`n x dim`, row-major) in place. `graph` is the fuzzy graph (`graph.n == n`), normally
+/// symmetric; a directed graph also works: every stored entry `(i, j)` is one edge (head `i`, tail `j`), used
+/// once, and both ends move, exactly as in umap-learn.
 ///
 /// Panics when `emb.len() != n * dim`, `graph.n != n` or `dim` is 0 or above [`MAX_DIM`].
 pub fn optimize_layout(emb: &mut [f32], n: usize, dim: usize, graph: &Csr, a: f32, b: f32, params: &SgdParams) {
