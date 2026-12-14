@@ -1,4 +1,5 @@
 //! umapx: UMAP layout from a precomputed kNN graph. Work in progress; see README.md.
 pub mod curve;
 pub mod graph;
+pub mod init;
 pub mod sgd;

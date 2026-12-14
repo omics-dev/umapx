@@ -9,3 +9,6 @@ publish = false
 
 [dependencies]
 rayon = "1"
+faer = "0.24"
+rand = "0.9"
+rand_chacha = "0.9"
