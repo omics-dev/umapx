@@ -32,6 +32,8 @@ pub const DENSE_MAX: usize = 2048;
 pub enum InitError {
     /// `n_components` is zero or too large for the graph.
     BadInput(String),
+    /// `component_centroids` has the wrong length or non-finite values.
+    BadCentroids(String),
     /// More than `2 * dim` connected components: needs the data centroids, which are not available.
     TooManyComponents { components: usize, max: usize },
     /// The eigensolver did not reach the tolerance (best residual norm given).
@@ -44,6 +46,7 @@ impl std::fmt::Display for InitError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             InitError::BadInput(s) => write!(f, "bad input: {s}"),
+            InitError::BadCentroids(s) => write!(f, "bad component centroids: {s}"),
             InitError::TooManyComponents { components, max } => write!(
                 f,
                 "graph has {components} connected components, spectral init supports at most {max} (2 * dim) without data centroids"
@@ -102,25 +105,57 @@ pub fn try_spectral_init(graph: &Csr, n_components: usize, seed: u64) -> Result<
     }
     let (nc, labels) = connected_components(graph);
     if nc > 1 {
-        return multi_component_layout(graph, nc, &labels, n_components, seed);
+        return multi_component_layout(graph, nc, &labels, n_components, seed, None);
     }
     Ok(connected_layout(graph, n_components, seed)?.into_iter().map(|x| x as f32).collect())
 }
 
-fn multi_component_layout(graph: &Csr, nc: usize, labels: &[u32], dim: usize, seed: u64) -> Result<Vec<f32>, InitError> {
-    if nc > 2 * dim {
-        return Err(InitError::TooManyComponents { components: nc, max: 2 * dim });
+/// Like [`try_spectral_init`], but with more than `2 * n_components` components the components are placed by
+/// [`crate::placement`] instead of failing: on a grid (ordered by size), or, with `centroids` (row-major, one
+/// row per component in [`connected_components`] label order), from a spectral embedding of the centroids.
+pub fn try_spectral_init_placed(graph: &Csr, n_components: usize, seed: u64, centroids: Option<&[f32]>) -> Result<Vec<f32>, InitError> {
+    if n_components == 0 {
+        return Err(InitError::BadInput("n_components is 0".into()));
     }
-    // meta positions: +e_i for the first ceil(nc/2) components, then -e_i
-    let k = nc.div_ceil(2);
-    let mut meta = vec![0.0f64; nc * dim];
-    for c in 0..nc {
-        if c < k {
-            meta[c * dim + c] = 1.0;
-        } else {
-            meta[c * dim + (c - k)] = -1.0;
+    let (nc, labels) = connected_components(graph);
+    if nc <= 1 {
+        return Ok(connected_layout(graph, n_components, seed)?.into_iter().map(|x| x as f32).collect());
+    }
+    let meta = if nc > 2 * n_components {
+        let mut sizes = vec![0usize; nc];
+        for &l in &labels {
+            sizes[l as usize] += 1;
         }
-    }
+        Some(match centroids {
+            Some(c) => crate::placement::centroid_meta(c, &sizes, n_components)?,
+            None => crate::placement::grid_meta(&sizes, n_components),
+        })
+    } else {
+        None
+    };
+    multi_component_layout(graph, nc, &labels, n_components, seed, meta)
+}
+
+fn multi_component_layout(graph: &Csr, nc: usize, labels: &[u32], dim: usize, seed: u64, placed: Option<Vec<f64>>) -> Result<Vec<f32>, InitError> {
+    let meta = match placed {
+        Some(m) => m,
+        None => {
+            if nc > 2 * dim {
+                return Err(InitError::TooManyComponents { components: nc, max: 2 * dim });
+            }
+            // meta positions: +e_i for the first ceil(nc/2) components, then -e_i
+            let k = nc.div_ceil(2);
+            let mut meta = vec![0.0f64; nc * dim];
+            for c in 0..nc {
+                if c < k {
+                    meta[c * dim + c] = 1.0;
+                } else {
+                    meta[c * dim + (c - k)] = -1.0;
+                }
+            }
+            meta
+        }
+    };
     let mut members: Vec<Vec<usize>> = vec![Vec::new(); nc];
     for (v, &l) in labels.iter().enumerate() {
         members[l as usize].push(v);
@@ -136,6 +171,8 @@ fn multi_component_layout(graph: &Csr, nc: usize, labels: &[u32], dim: usize, se
             .filter(|&d| d > 0.0)
             .fold(f64::INFINITY, f64::min)
             / 2.0;
+        // identical meta positions (centroids that coincide) leave no distance to scale by
+        let data_range = if data_range.is_finite() && data_range > 0.0 { data_range } else { 1.0 };
         let m = nodes.len();
         if m < 2 * dim || m <= dim + 1 {
             for &v in nodes {

@@ -81,9 +81,7 @@ fn run(c: &Cli) -> Result<String, Box<dyn std::error::Error>> {
     }
     let knn_idx = idx.to_u32()?;
     let knn_dist = dist.to_f32()?;
-    if let Some(&bad) = knn_idx.iter().find(|&&v| v as usize >= n) {
-        return Err(format!("knn index {bad} out of range for n = {n}").into());
-    }
+    // index range, NaN/inf, ordering etc. are checked (with the offending rows) by `fit_timed`
     let init = match &c.init {
         Some(p) => {
             let a = npy::read(p)?;
@@ -114,6 +112,15 @@ fn run(c: &Cli) -> Result<String, Box<dyn std::error::Error>> {
     };
     let load_s = t0.elapsed().as_secs_f64();
     let r = fit_timed(&knn_idx, &knn_dist, n, k, &p)?;
+    if !r.isolated.is_empty() {
+        let first: Vec<String> = r.isolated.iter().take(10).map(|i| i.to_string()).collect();
+        eprintln!(
+            "umapx: warning: {} cell(s) have no neighbours in the graph and get NaN rows (rows {}{})",
+            r.isolated.len(),
+            first.join(", "),
+            if r.isolated.len() > 10 { ", ..." } else { "" }
+        );
+    }
     npy::write_f32(&c.output, &r.embedding, &[n, 2])?;
     let mode_s = match c.mode {
         ModeArg::Parallel => "parallel",
