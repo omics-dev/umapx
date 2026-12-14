@@ -20,14 +20,14 @@ umap-learn spectral init `random_state=seed` (single-threaded SGD); `learn-unsee
 three repeated runs); `rs-random` / `rs-pca` = patched umap-rs with random / PCA init. Quality: knn_pres, trust,
 purity_label, sil_label, sil_leiden (lib `quality`, all higher is better).
 
-## Quality (mean over 3 runs)
+## Quality (mean over 3 runs; re-run after the `fix(sgd)` round-assignment change, see "SGD quality investigation")
 
 brain10k (n=10 043):
 
 | tool | knn_pres | trust | sil_label | purity_label | sil_leiden |
 |---|---|---|---|---|---|
-| umapx-det | 0.2176 | 0.9310 | 0.1617 | 0.8328 | 0.3170 |
-| umapx-par | 0.2185 | 0.9320 | 0.0655 | 0.8333 | 0.3435 |
+| umapx-det | 0.2173 | 0.9312 | 0.1195 | 0.8331 | 0.3255 |
+| umapx-par | 0.2187 | 0.9320 | 0.0926 | 0.8333 | 0.3347 |
 | learn-seeded | 0.2175 | 0.9315 | 0.0633 | 0.8336 | 0.3268 |
 | learn-unseeded | 0.2192 | 0.9317 | 0.2069 | 0.8334 | 0.3409 |
 | rs-random | 0.2179 | 0.9323 | -0.0537 | 0.8327 | 0.2607 |
@@ -37,14 +37,17 @@ bmmc (n=19 999):
 
 | tool | knn_pres | trust | sil_label | purity_label | sil_leiden |
 |---|---|---|---|---|---|
-| umapx-det | 0.2305 | 0.9841 | 0.1713 | 0.7908 | 0.4284 |
-| umapx-par | 0.2324 | 0.9850 | 0.1742 | 0.7939 | 0.4282 |
+| umapx-det | 0.2333 | 0.9851 | 0.1700 | 0.7933 | 0.4220 |
+| umapx-par | 0.2333 | 0.9850 | 0.1750 | 0.7933 | 0.4252 |
 | learn-seeded | 0.2324 | 0.9852 | 0.1731 | 0.7946 | 0.4271 |
 | learn-unseeded | 0.2329 | 0.9851 | 0.1800 | 0.7933 | 0.4256 |
 | rs-random | 0.2352 | 0.9847 | 0.1120 | 0.7918 | 0.3997 |
 | rs-pca | 0.2353 | 0.9853 | 0.1774 | 0.7938 | 0.4248 |
 
 ## Time (mean of 3, seconds)
+
+(First run, before the round-assignment fix. In the second run, on a more loaded host, umapx-det took 2.6 s on bmmc and 2.7 s
+on brain10k, umapx-par 1.7 s and 2.0 s; controlled SGD timings are in "SGD quality investigation".)
 
 "wall" is the whole process (umapx: npy load + fit + write; umap-learn: import + numba JIT warm-up + fit; umap-rs: load
 store + fit), "in-tool" is umapx's `total`, umap-learn's warm `fit_s`, umap-rs's `total_s`.
@@ -92,10 +95,10 @@ Procrustes disparity between runs with the same seed (0 = identical):
 |---|---|---|---|---|
 | learn seeded vs learn seeded (baseline) | 0.124 | 0.392 | 0.0127 | 0.541 |
 | learn unseeded vs learn unseeded | 0.197 | 0.411 | 0.0215 | 0.511 |
-| umapx-det seed vs seed | 0.220 | 0.410 | 0.062 | 0.520 |
-| umapx-par seed vs seed | 0.182 | 0.394 | 0.071 | 0.503 |
-| umapx-det vs learn seeded | 0.154 | 0.398 | 0.058 | 0.506 |
-| umapx-par vs learn seeded | 0.179 | 0.394 | 0.052 | 0.511 |
+| umapx-det seed vs seed | 0.204 | 0.407 | 0.068 | 0.494 |
+| umapx-par seed vs seed | 0.185 | 0.382 | 0.071 | 0.512 |
+| umapx-det vs learn seeded | 0.192 | 0.397 | 0.078 | 0.501 |
+| umapx-par vs learn seeded | 0.172 | 0.387 | 0.052 | 0.512 |
 | rs-random vs learn seeded | 0.800 | 0.382 | 0.724 | 0.465 |
 | rs-pca vs learn seeded | 0.772 | 0.405 | 0.388 | 0.533 |
 
@@ -124,32 +127,76 @@ curve is not the requested one.
 unseeded). Single-seed values with this few runs are coarse; the z column of the full report gives the distance in
 umap-learn standard deviations.
 
-brain10k, umapx-par: all five metrics within noise. umapx-det: knn_pres and sil_label within; trust 0.9310 (range
-0.9311..0.9323), purity_label 0.8328 (0.8329..0.8341) and sil_leiden 0.3170 (0.3211..0.3760) are below the range, by
-1.2, 1.7 and 0.9 umap-learn sd (the misses are within 0.0001 for trust and purity).
+After the round-assignment fix (second run of the suite, same seeds): on brain10k and bmmc both umapx modes are within
+umap-learn's noise range on knn_pres, trust, sil_label, purity_label and sil_leiden (bmmc det: knn_pres 0.2333 in
+0.2318..0.2339, trust 0.9851 in 0.9846..0.9853, purity 0.7933 in 0.7926..0.7950; brain10k det: knn_pres 0.2173 in
+0.2171..0.2191, trust 0.9312 in 0.9311..0.9323, purity 0.8331 in 0.8324..0.8341). Before the fix umapx-det was below the
+range on bmmc (knn_pres 0.2305, trust 0.9841, purity 0.7908, -3.5 / -6.8 / -3.9 sd) and marginally on brain10k.
 
-bmmc, umapx-par: all five within noise. umapx-det is **worse than umap-learn** on four of five: knn_pres 0.2305 (range
-0.2318..0.2335, -3.5 sd), trust 0.9841 (0.9849..0.9854, -6.8 sd), purity_label 0.7908 (0.7929..0.7950, -3.9 sd),
-sil_label 0.1713 (0.1718..0.1907, marginal); sil_leiden within. The gaps are small in absolute terms (trust -0.0010,
-purity -0.004) but consistent in both datasets, and umapx-par does not show them, so the deterministic scheduling
-costs a little quality.
-
-Agreement with umap-learn: on brain10k umapx-det vs learn is within the umap-learn seed-to-seed baseline (Procrustes
-0.154 vs baseline 0.089..0.177, knn_overlap inside); umapx-par is marginally outside on Procrustes (0.179 vs 0.177). On
-bmmc both umapx modes are **not within baseline**: Procrustes 0.058 / 0.052 against 0.004..0.017, knn_overlap 0.506 /
-0.511 against 0.539..0.545. The cause is run-to-run spread of umapx itself: its seed-to-seed Procrustes on bmmc is 0.062
-(det) and 0.071 (par), five times umap-learn's 0.013. The initial layout is not the source (after one epoch two seeds
-differ by 8e-9), so the SGD amplifies the seed more than umap-learn does. Global arrangement still agrees well
-(centroid_rho 0.94 vs 0.96 for learn vs learn).
+Agreement with umap-learn (second run): umapx-det vs learn Procrustes 0.192 (brain10k, baseline 0.089..0.177) and 0.078
+(bmmc, baseline 0.004..0.017); umapx-par 0.172 and 0.052. These stay outside the 3-seed baseline, but that baseline is
+unrepresentative: see "SGD quality investigation", where umap-learn itself, from one fixed init and 16 different seeds,
+has pairwise Procrustes 0.058 on average (0.005..0.129) on bmmc, the same as umapx-det (0.068) and umapx-par (0.071). The
+seed sensitivity is inherent to the data (a few discrete arrangement choices), not an umapx defect.
 
 umap-rs (patched) differs from umap-learn by Procrustes 0.72-0.80 (random init) and 0.39-0.77 (PCA init), i.e. a
 different global arrangement, while local metrics are comparable; random init loses on sil_label and sil_leiden on both
 datasets (bmmc -9.9 and -7.0 sd).
 
+## SGD quality investigation (branch `fix-sgd-quality`)
+
+Symptom: bmmc umapx-det below umap-learn on trust / knn_pres / purity, and umapx seed-to-seed Procrustes 5x umap-learn's.
+Controlled experiments (scratch scripts in `$TMPDIR/umapx-sgdq`; same graph and the same init array = umap-learn's own
+spectral init dumped with `n_epochs=0` and passed as `init=npy` / `Init::Given`; 8 or 16 seeds that change only the SGD
+random stream; `examples/sgd_eval.rs` runs umapx on the dumped arrays):
+
+| config (bmmc, 16 seeds unless noted) | trust | knn_pres | purity |
+|---|---|---|---|
+| umap-learn serial | 0.9850 | 0.2320 | 0.7942 |
+| umapx parallel, 1 thread (umap-learn's edge order) | 0.9850 | 0.2323 | 0.7934 |
+| umapx parallel, 16 threads (Hogwild), 8 seeds | 0.9849 | 0.2323 | 0.7931 |
+| umapx serial, edges shuffled (8 seeds) | 0.9851 | 0.2316 | 0.7933 |
+| deterministic, old scheme, 4 rounds | 0.9840 | 0.2295 | 0.7917 |
+| deterministic, old scheme, 8 / 16 / 64 rounds (8 seeds) | 0.9844 / 0.9845 / 0.9845 | 0.2306 / 0.2308 / 0.2311 | 0.7928 / 0.7920 / 0.7920 |
+| deterministic, old scheme, 256 rounds, serial-like (8 seeds) | 0.9844 | 0.2308 | 0.7924 |
+| deterministic, round by hash of directed edge, 16 / 256 rounds | 0.9848 / 0.9849 | 0.2312 / 0.2314 | 0.7930 / 0.7934 |
+| deterministic, greedy degree-balanced rounds, 16 rounds (8 seeds) | 0.9849 | 0.2308 | 0.7933 |
+| **deterministic, round = position in the head's edge list, 8 / 12 / 16 / 24 / 32 rounds** | 0.9847 / 0.9849 / 0.9849 / 0.9850 / 0.9850 | 0.2311 / 0.2315 / 0.2319 / 0.2320 / 0.2321 | 0.7932 / 0.7931 / 0.7933 / 0.7933 / 0.7934 |
+
+Findings.
+
+* Ruled out: the negative-sampling stream and counts, the `epochs_per_negative_sample` bookkeeping, the learning-rate
+  schedule and the Hogwild atomics. umapx run serially (parallel mode, 1 thread, same code path) reproduces umap-learn
+  (0.2323 vs 0.2320 knn_pres), and 16-thread Hogwild too. The edge visiting order is not it either (shuffled serial 0.2316).
+  umapx's spectral init differs from umap-learn's (Procrustes 0.0147 on bmmc, eigensolver tolerance) but the SGD from
+  the same init shows the same gap, so the init is not the cause. Suspected overshoot of hub vertices and of early
+  high-learning-rate epochs was tested too (more rounds only in the first 30/100 epochs: no gain; only in the last
+  epochs: no gain; the middle epochs matter): not the mechanism.
+* Cause: the deterministic round assignment. Edges were put into rounds by a hash of the pair (one round per direction),
+  which destroys umap-learn's row-major structure in which a head vertex walks through its neighbour list, each step
+  seeing the head moved by the previous one. Even 256 hash rounds (almost no conflicts at all) stayed 0.001 below serial
+  and 4 rounds 0.003 below. The back-to-back processing of the two directions of a pair also contributed (hashing each
+  directed edge separately recovered half of the gap).
+* Fix: the `t`-th edge of a head goes to round `t % rounds`, default 16 rounds (`src/sgd.rs`). 16 rounds reach serial
+  quality within noise; the unit test `head_edges_follow_the_serial_order` pins the property (two rounds equal the
+  serial order for a head with two edges, one round does not). Bit-identity across thread counts is unchanged.
+* Cost: bmmc SGD, 16 threads, 3 repeats: 4 rounds (old) 1.2 s, 8 rounds 1.6 s, 16 rounds 2.3 s, 32 rounds 3.4 s; parallel mode 1.3 s;
+  in the full suite (loaded host) umapx-det totals 2.6 s on bmmc (was 1.6 s) and 2.7 s on brain10k (was 1.5 s);
+  bmmc69k det 7.6 s (was 6.2 s). `rounds` can be lowered (8 rounds: knn_pres 0.2311, still above the old scheme's 0.2295).
+* Seed sensitivity is inherent: umap-learn from one fixed init (init array, no noise) and 16 seeds has pairwise Procrustes
+  0.058 on average (0.005..0.129; several distinct global arrangements, e.g. seeds {0, 2, 6, 7} agree within 0.03 and seed 1
+  is 0.10 from seed 0); changing only the 1e-4 init noise with the SGD seed fixed also moves it by 0.016..0.12. The suite's 0.013
+  came from the three spectral seeds 0..2 that happen to land in the same arrangement. umapx-det / umapx-par from the same init:
+  0.045..0.064 / 0.052 pairwise, and the distance to the nearest umap-learn run (0.014-0.022) is far below
+  umap-learn's own seed-to-seed mean, so umapx's layouts are members of umap-learn's family of outcomes.
+
+Reproduce: `cargo build --release --offline --examples` then, from `$TMPDIR/umapx-sgdq`, the scripts `inits.py` (dump inits),
+`modes.py DATASET NSEEDS mode:rounds ...` (runs, quality, Procrustes); the suite itself:
+`CARGO_TARGET_DIR=$TMPDIR/cargo-target-umapx-sgdq cargo build --release --offline` then
+`python -I tools/regression.py --bin $TMPDIR/cargo-target-umapx-sgdq/release/umapx` (about 16 min).
+
 ## Concerns
 
-1. umapx seed-to-seed spread is larger than umap-learn's on bmmc (0.062 vs 0.013 Procrustes); worth checking the SGD
-   schedule (epoch/edge sampling, learning rate decay, negative sampling) against umap-learn.
-2. Deterministic mode is slightly below parallel and umap-learn in trust/knn_pres/purity on bmmc.
-3. umapx spends about half of its time in the spectral init (0.5-1.1 s of 1.2-1.7 s).
-4. RSS numbers from the lib are unusable (see above).
+1. Deterministic mode now costs about 1.6-2x the parallel mode's SGD time (16 rounds); fewer rounds trade quality for time.
+2. umapx spends a large share of its time in the spectral init (0.5-1.1 s).
+3. RSS numbers from the lib are unusable (see above).

@@ -38,7 +38,7 @@ fn main() {
         n_epochs: opt("--epochs", &default_n_epochs(n).to_string()).parse().unwrap(),
         seed: opt("--seed", "0").parse().unwrap(),
         mode,
-        rounds: opt("--rounds", "4").parse().unwrap(),
+        rounds: opt("--rounds", "16").parse().unwrap(),
         ..Default::default()
     };
     let pool = rayon::ThreadPoolBuilder::new().num_threads(threads).build().unwrap();
