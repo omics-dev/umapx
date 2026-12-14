@@ -23,11 +23,14 @@
 //!   from the positions at the start of the round (in parallel, each edge writes only its own slot),
 //!   then a second parallel pass sums, per vertex, the displacements of its incident edges in ascending
 //!   edge order and applies them. Rounds run in sequence, so the update is Jacobi (synchronous) inside a
-//!   round and Gauss-Seidel between rounds. Round 0 holds the edges `j < k`, round 1 the edges `j > k`
-//!   (the two directions of a symmetric pair never share a round, which recovers most of the serial
-//!   order's feedback between a pair); more rounds (`rounds = 4, 6, ..`) additionally split by a hash of
-//!   the pair. The differences from umap-learn's serial order are: positions inside a round are not
-//!   refreshed between edges, and negative samples are drawn from a counter-based generator.
+//!   round and Gauss-Seidel between rounds. The `t`-th (retained) edge of a head vertex goes to round
+//!   `t % rounds`: a head walks through its neighbour list one edge per round, exactly like umap-learn's
+//!   row-major edge order, and only tails (and the rare head with more than `rounds` edges) can collect
+//!   several displacements in one round. This matters: assigning edges to rounds by a hash of the pair
+//!   (the earlier scheme) loses 0.003 kNN preservation on bmmc at 4 rounds and does not reach serial quality
+//!   even at 256 rounds, because the head's feedback between its consecutive edges is lost.
+//!   The differences from umap-learn's serial order are: positions inside a round are not refreshed
+//!   between edges, and negative samples are drawn from a counter-based generator.
 
 use crate::graph::Csr;
 use rayon::prelude::*;
@@ -52,7 +55,8 @@ pub struct SgdParams {
     pub repulsion_strength: f32,
     pub seed: u64,
     pub mode: Mode,
-    /// Deterministic mode only: rounds per epoch (1, or an even number). 4 by default (closest to umap-learn, see tools/sgd_eval.py).
+    /// Deterministic mode only: rounds per epoch (at least 1; 1 is plain Jacobi). 16 by default: more rounds
+    /// follow umap-learn's serial order more closely and cost time (bmmc, 20k cells: 8 rounds 1.6 s, 16 rounds 2.3 s).
     pub rounds: usize,
 }
 
@@ -65,7 +69,7 @@ impl Default for SgdParams {
             repulsion_strength: 1.0,
             seed: 0,
             mode: Mode::Parallel,
-            rounds: 4,
+            rounds: 16,
         }
     }
 }
@@ -340,17 +344,16 @@ fn incidence(n: usize, key: impl Fn(usize) -> usize, m: usize) -> (Vec<usize>, V
 
 fn deterministic(emb: &mut [f32], n: usize, dim: usize, edges: Vec<Edge>, a: f32, b: f32, p: &SgdParams) {
     let rounds = p.rounds.max(1);
-    assert!(rounds == 1 || rounds.is_multiple_of(2), "rounds must be 1 or even");
     let mut parts: Vec<Vec<Edge>> = (0..rounds).map(|_| Vec::new()).collect();
+    // edges come in row-major order (build_edges): the t-th edge of a head goes to round t % rounds
+    let (mut last_head, mut t) = (u32::MAX, 0usize);
     for e in edges {
-        let r = if rounds == 1 {
-            0
-        } else {
-            let (lo, hi) = (e.head.min(e.tail) as u64, e.head.max(e.tail) as u64);
-            let dir = (e.head > e.tail) as usize;
-            dir + 2 * (mix(lo.wrapping_mul(GOLDEN) ^ hi) % (rounds as u64 / 2)) as usize
-        };
-        parts[r].push(e);
+        if e.head != last_head {
+            last_head = e.head;
+            t = 0;
+        }
+        parts[t % rounds].push(e);
+        t += 1;
     }
     let mut rs: Vec<Round> = parts
         .into_iter()
@@ -454,14 +457,27 @@ mod tests {
         for (g, w) in emb.iter().zip(want) {
             assert!((g - w).abs() < 1e-5, "{emb:?}");
         }
-        // two rounds (one per direction) reproduce the serial order
-        let mut emb = vec![0.0, 0.0, 2.0, 0.0];
-        let p = SgdParams { rounds: 2, ..p };
-        optimize_layout(&mut emb, 2, 2, &pair_graph(), 1.0, 1.0, &p);
-        let want = [1.489_655, 0.0, 0.510_345, 0.0];
-        for (g, w) in emb.iter().zip(want) {
-            assert!((g - w).abs() < 1e-5, "{emb:?}");
+    }
+
+    /// A head with two edges: round `t % rounds` puts them in successive rounds, so two rounds reproduce
+    /// umap-learn's row-major order (the second edge sees the head moved by the first), one round does not.
+    #[test]
+    fn head_edges_follow_the_serial_order() {
+        // vertex 0 at x = 0 with edges to vertex 1 (x = 2) and vertex 2 (x = 3)
+        let g = Csr { n: 3, indptr: vec![0, 2, 2, 2], indices: vec![1, 2], data: vec![1.0, 1.0] };
+        let start = vec![0.0, 0.0, 2.0, 0.0, 3.0, 0.0];
+        let base = SgdParams { n_epochs: 2, negative_sample_rate: 0, ..Default::default() };
+        let mut serial = start.clone();
+        let p = SgdParams { mode: Mode::Parallel, ..base.clone() };
+        rayon::ThreadPoolBuilder::new().num_threads(1).build().unwrap().install(|| optimize_layout(&mut serial, 3, 2, &g, 1.0, 1.0, &p));
+        let mut two = start.clone();
+        optimize_layout(&mut two, 3, 2, &g, 1.0, 1.0, &SgdParams { mode: Mode::Deterministic, rounds: 2, ..base.clone() });
+        let mut one = start.clone();
+        optimize_layout(&mut one, 3, 2, &g, 1.0, 1.0, &SgdParams { mode: Mode::Deterministic, rounds: 1, ..base });
+        for (g, w) in two.iter().zip(&serial) {
+            assert!((g - w).abs() < 1e-5, "two rounds {two:?} serial {serial:?}");
         }
+        assert!((one[0] - serial[0]).abs() > 1e-3, "one round {one:?} serial {serial:?}");
     }
 
     /// Negative sampling pushes the head away from every sampled vertex: with 3 points and a graph whose only
