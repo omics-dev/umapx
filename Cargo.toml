@@ -1,0 +1,10 @@
+[package]
+name = "umapx"
+version = "0.0.0"
+edition = "2021"
+description = "UMAP layout in Rust: umap-learn parity, seeded and deterministic, parallel"
+license = "BSD-3-Clause"
+repository = "https://github.com/omics-dev/umapx"
+publish = false
+
+[dependencies]
