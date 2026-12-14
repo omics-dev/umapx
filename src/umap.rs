@@ -127,8 +127,8 @@ pub struct FitReport {
 pub fn fit_timed(knn_idx: &[u32], knn_dist: &[f32], n: usize, k: usize, p: &UmapParams) -> Result<FitReport, UmapError> {
     let t0 = Instant::now();
     let dim = p.n_components;
-    if dim == 0 {
-        return Err(UmapError::BadInput("n_components is 0".into()));
+    if dim == 0 || dim > crate::sgd::MAX_DIM {
+        return Err(UmapError::BadInput(format!("n_components is {dim}, must be in 1..={}", crate::sgd::MAX_DIM)));
     }
     if dim > MAX_DIM {
         return Err(UmapError::BadInput(format!("n_components {dim} is above the supported maximum {MAX_DIM}")));

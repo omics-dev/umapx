@@ -19,7 +19,7 @@ enum InitArg {
     Random,
 }
 
-/// UMAP layout (2-D) from a kNN graph with each cell first in its own row (scanpy / cellNeighbors order).
+/// UMAP layout (2-D by default) from a kNN graph with each cell first in its own row (scanpy / cellNeighbors order).
 #[derive(Parser)]
 #[command(version, about)]
 struct Cli {
@@ -29,10 +29,13 @@ struct Cli {
     /// kNN distances, n x k, float32/float64, C order, self first
     #[arg(long)]
     knn_dist: PathBuf,
-    /// Starting layout, n x 2 float32/float64 (used as is; overrides --init-kind)
+    /// Starting layout, n x n-components float32/float64 (used as is; overrides --init-kind)
     #[arg(long)]
     init: Option<PathBuf>,
-    /// Output layout, n x 2 float32 .npy
+    /// Embedding dimension, 1 to 16
+    #[arg(long, default_value_t = 2)]
+    n_components: usize,
+    /// Output layout, n x n-components float32 .npy
     #[arg(short, long)]
     output: PathBuf,
     #[arg(long, default_value_t = 0.1)]
@@ -85,8 +88,8 @@ fn run(c: &Cli) -> Result<String, Box<dyn std::error::Error>> {
     let init = match &c.init {
         Some(p) => {
             let a = npy::read(p)?;
-            if a.dims2()? != (n, 2) {
-                return Err(format!("init shape {:?}, expected [{n}, 2]", a.shape).into());
+            if a.dims2()? != (n, c.n_components) {
+                return Err(format!("init shape {:?}, expected [{n}, {}]", a.shape, c.n_components).into());
             }
             Init::Given(a.to_f32()?)
         }
@@ -100,6 +103,7 @@ fn run(c: &Cli) -> Result<String, Box<dyn std::error::Error>> {
         ModeArg::Deterministic => Mode::Deterministic,
     };
     let p = UmapParams {
+        n_components: c.n_components,
         min_dist: c.min_dist,
         spread: c.spread,
         a: c.a,
@@ -121,13 +125,13 @@ fn run(c: &Cli) -> Result<String, Box<dyn std::error::Error>> {
             if r.isolated.len() > 10 { ", ..." } else { "" }
         );
     }
-    npy::write_f32(&c.output, &r.embedding, &[n, 2])?;
+    npy::write_f32(&c.output, &r.embedding, &[n, c.n_components])?;
     let mode_s = match c.mode {
         ModeArg::Parallel => "parallel",
         ModeArg::Deterministic => "deterministic",
     };
     Ok(format!(
-        "{{\"graph_s\":{:.6},\"init_s\":{:.6},\"sgd_s\":{:.6},\"load_s\":{:.6},\"total\":{:.6},\"a\":{:e},\"b\":{:e},\"epochs\":{},\"n\":{},\"k\":{},\"threads\":{},\"mode\":\"{}\"}}",
+        "{{\"graph_s\":{:.6},\"init_s\":{:.6},\"sgd_s\":{:.6},\"load_s\":{:.6},\"total\":{:.6},\"a\":{:e},\"b\":{:e},\"epochs\":{},\"n\":{},\"k\":{},\"n_components\":{},\"threads\":{},\"mode\":\"{}\"}}",
         r.graph_s,
         r.init_s,
         r.sgd_s,
@@ -138,6 +142,7 @@ fn run(c: &Cli) -> Result<String, Box<dyn std::error::Error>> {
         r.n_epochs,
         n,
         k,
+        c.n_components,
         rayon::current_num_threads(),
         mode_s
     ))
