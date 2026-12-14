@@ -163,6 +163,8 @@ fn iterative_solver_is_thread_count_independent_and_converged() {
     let run = |t: usize| rayon::ThreadPoolBuilder::new().num_threads(t).build().unwrap().install(|| spectral_init(&g, 3, 5));
     let a = run(1);
     assert_eq!(a, run(4));
+    assert_eq!(a, run(3));
+    assert_eq!(a, run(16));
     assert_eq!(a, run(1));
     // eigen-residual of L v = (1 - theta) v and orthogonality to the trivial eigenvector sqrt(deg)
     let deg: Vec<f64> = (0..g.n).map(|i| g.row(i).1.iter().map(|&x| x as f64).sum()).collect();

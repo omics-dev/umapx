@@ -2,6 +2,7 @@
 pub mod curve;
 pub mod graph;
 pub mod init;
+mod lobpcg;
 pub mod npy;
 pub mod sgd;
 pub mod umap;

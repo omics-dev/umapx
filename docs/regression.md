@@ -151,5 +151,8 @@ datasets (bmmc -9.9 and -7.0 sd).
 1. umapx seed-to-seed spread is larger than umap-learn's on bmmc (0.062 vs 0.013 Procrustes); worth checking the SGD
    schedule (epoch/edge sampling, learning rate decay, negative sampling) against umap-learn.
 2. Deterministic mode is slightly below parallel and umap-learn in trust/knn_pres/purity on bmmc.
-3. umapx spends about half of its time in the spectral init (0.5-1.1 s of 1.2-1.7 s).
+3. umapx spends about half of its time in the spectral init (0.5-1.1 s of 1.2-1.7 s). Addressed by the fused LOBPCG
+   sweeps in `src/lobpcg.rs` (same iterations and eigenvectors; `examples/init_bench.rs` times it): spectral init alone,
+   median of 7 on a loaded 128-core machine, 10 043 / 19 999 / 69 243 rows: 0.78-0.80 / 0.60-0.65 / 2.1-2.2 s before,
+   0.17 / 0.14-0.16 / 0.43-0.51 s after.
 4. RSS numbers from the lib are unusable (see above).

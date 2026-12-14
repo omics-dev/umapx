@@ -9,9 +9,7 @@
 //! Solvers (pure Rust, no C dependencies):
 //! * `n < DENSE_MAX`: dense symmetric eigendecomposition of `L` (faer).
 //! * otherwise: block LOBPCG on `D^-1/2 A D^-1/2` for its largest eigenpairs, with the trivial eigenvector
-//!   deflated (cf. the randomised block iteration in `scdeeptools/rust/src/spectral.rs`). Sparse products and
-//!   Gram matrices run in parallel over fixed row chunks and are summed in a fixed order, so results do not
-//!   depend on the number of threads.
+//!   deflated (see [`crate::lobpcg`]). Results do not depend on the number of threads.
 //!
 //! Disconnected graphs: components are laid out like `multi_component_layout` (each one embedded on its own,
 //! scaled and placed at a meta position). umap-learn computes the meta positions of the components from
@@ -26,16 +24,9 @@ use crate::graph::Csr;
 use faer::Mat;
 use rand::{Rng, SeedableRng};
 use rand_chacha::ChaCha8Rng;
-use rayon::prelude::*;
 
 /// Graphs smaller than this use the dense eigensolver.
 pub const DENSE_MAX: usize = 2048;
-const ROW_CHUNK: usize = 1024;
-/// Minimum rows per rayon task in the row-wise kernels (the work per row is tiny; more tasks only add overhead).
-const MIN_ROWS: usize = 1024;
-const TOL: f64 = 1e-6;
-const ACCEPT_TOL: f64 = 1e-4;
-const MAX_ITER: usize = 5000;
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum InitError {
@@ -204,16 +195,17 @@ fn connected_layout(graph: &Csr, dim: usize, seed: u64) -> Result<Vec<f64>, Init
         let (_, vecs) = eigh(&l, n);
         return Ok((0..n).flat_map(|i| (1..=dim).map(move |c| (i, c))).map(|(i, c)| vecs[i * n + c]).collect());
     }
-    // the kernels are small (a few flops per row): more than about one thread per 2500 rows only adds overhead
-    let threads = rayon::current_num_threads().min((n / 2500).max(1));
+    // the kernels are small (a few flops per row): more than about one thread per 1000 rows (and than 32 in all)
+    // only adds synchronisation overhead (measured at n = 10k, 20k and 69k)
+    let threads = rayon::current_num_threads().min((n / 1000).clamp(1, 32));
     match rayon::ThreadPoolBuilder::new().num_threads(threads).build() {
-        Ok(pool) => pool.install(|| lobpcg_layout(graph, &isd, &deg, dim, seed)),
-        Err(_) => lobpcg_layout(graph, &isd, &deg, dim, seed),
+        Ok(pool) => pool.install(|| crate::lobpcg::layout(graph, &isd, &deg, dim, seed)),
+        Err(_) => crate::lobpcg::layout(graph, &isd, &deg, dim, seed),
     }
 }
 
 /// Dense symmetric eigendecomposition: (ascending eigenvalues, row-major eigenvector matrix with vectors in columns).
-fn eigh(a: &[f64], n: usize) -> (Vec<f64>, Vec<f64>) {
+pub(crate) fn eigh(a: &[f64], n: usize) -> (Vec<f64>, Vec<f64>) {
     let m = Mat::<f64>::from_fn(n, n, |i, j| 0.5 * (a[i * n + j] + a[j * n + i]));
     let e = m.self_adjoint_eigen(faer::Side::Lower).expect("symmetric eigendecomposition");
     let s = e.S().column_vector();
@@ -221,277 +213,9 @@ fn eigh(a: &[f64], n: usize) -> (Vec<f64>, Vec<f64>) {
     ((0..n).map(|i| s[i]).collect(), (0..n * n).map(|x| u[(x / n, x % n)]).collect())
 }
 
-/// Normalised adjacency `D^-1/2 A D^-1/2` in CSR form (f64 values).
-struct Norm<'a> {
-    g: &'a Csr,
-    w: Vec<f64>,
-}
-
-impl Norm<'_> {
-    /// `y = M x` for row-major `n x p` blocks.
-    fn apply(&self, x: &[f64], p: usize) -> Vec<f64> {
-        let mut y = vec![0.0f64; x.len()];
-        y.par_chunks_mut(p).enumerate().with_min_len(MIN_ROWS).for_each(|(i, yi)| {
-            for q in self.g.indptr[i]..self.g.indptr[i + 1] {
-                let xj = &x[self.g.indices[q] as usize * p..][..p];
-                let w = self.w[q];
-                for (a, b) in yi.iter_mut().zip(xj) {
-                    *a += w * b;
-                }
-            }
-        });
-        y
-    }
-}
-
-/// `A^T B` for row-major `n x qa`, `n x qb`; fixed chunking and summation order (thread-count independent).
-fn gram(a: &[f64], qa: usize, b: &[f64], qb: usize) -> Vec<f64> {
-    gram_impl(a, qa, b, qb, false)
-}
-
-/// Like [`gram`] for a matrix known to be symmetric (`A^T A`, or `S^T M S`): computes the upper triangle and mirrors it.
-fn gram_sym(a: &[f64], b: &[f64], q: usize) -> Vec<f64> {
-    gram_impl(a, q, b, q, true)
-}
-
-fn gram_impl(a: &[f64], qa: usize, b: &[f64], qb: usize, sym: bool) -> Vec<f64> {
-    let parts: Vec<Vec<f64>> = a
-        .par_chunks(ROW_CHUNK * qa)
-        .zip(b.par_chunks(ROW_CHUNK * qb))
-        .map(|(ca, cb)| {
-            let mut g = vec![0.0f64; qa * qb];
-            for (ra, rb) in ca.chunks_exact(qa).zip(cb.chunks_exact(qb)) {
-                for (i, &x) in ra.iter().enumerate() {
-                    let from = if sym { i } else { 0 };
-                    for (gij, &y) in g[i * qb + from..(i + 1) * qb].iter_mut().zip(&rb[from..]) {
-                        *gij += x * y;
-                    }
-                }
-            }
-            g
-        })
-        .collect();
-    let mut g = vec![0.0f64; qa * qb];
-    for part in parts {
-        for (a, b) in g.iter_mut().zip(part) {
-            *a += b;
-        }
-    }
-    if sym {
-        for i in 0..qa {
-            for j in 0..i {
-                g[i * qb + j] = g[j * qb + i];
-            }
-        }
-    }
-    g
-}
-
-/// `S C` for row-major `n x q` and `q x p`.
-fn mul_small(s: &[f64], q: usize, c: &[f64], p: usize) -> Vec<f64> {
-    let mut out = vec![0.0f64; s.len() / q * p];
-    out.par_chunks_mut(p).zip(s.par_chunks(q)).with_min_len(MIN_ROWS).for_each(|(o, row)| {
-        for (k, &x) in row.iter().enumerate() {
-            for (a, &b) in o.iter_mut().zip(&c[k * p..(k + 1) * p]) {
-                *a += x * b;
-            }
-        }
-    });
-    out
-}
-
-/// `S[:, p..] C[p.., :]` for row-major `n x q` `s` and `q x p` `c`.
-fn mul_small_cols(s: &[f64], q: usize, p: usize, c: &[f64]) -> Vec<f64> {
-    let mut out = vec![0.0f64; s.len() / q * p];
-    out.par_chunks_mut(p).zip(s.par_chunks(q)).with_min_len(MIN_ROWS).for_each(|(o, row)| {
-        for (k, &x) in row.iter().enumerate().skip(p) {
-            for (a, &b) in o.iter_mut().zip(&c[k * p..(k + 1) * p]) {
-                *a += x * b;
-            }
-        }
-    });
-    out
-}
-
-/// Row-wise concatenation of blocks with `p` columns each.
-fn hcat(blocks: &[&[f64]], p: usize) -> Vec<f64> {
-    let q = blocks.len() * p;
-    let mut out = vec![0.0f64; blocks[0].len() / p * q];
-    out.par_chunks_mut(q).enumerate().with_min_len(MIN_ROWS).for_each(|(i, row)| {
-        for (b, blk) in blocks.iter().enumerate() {
-            row[b * p..(b + 1) * p].copy_from_slice(&blk[i * p..(i + 1) * p]);
-        }
-    });
-    out
-}
-
-/// SVQB orthonormalisation from the Gram matrix `g` (q x q) of a block `S`: returns `W` (q x r) such that
-/// `S W` is orthonormal, dropping directions with Gram eigenvalue below `1e-10` of the largest.
-fn svqb_weights(g: &[f64], q: usize) -> (Vec<f64>, usize) {
-    let (vals, vecs) = eigh(g, q);
-    let keep: Vec<usize> = (0..q).filter(|&j| vals[j] > 1e-10 * vals[q - 1].max(1e-300)).collect();
-    let r = keep.len();
-    let mut w = vec![0.0f64; q * r];
-    for (c, &j) in keep.iter().enumerate() {
-        let sc = 1.0 / vals[j].sqrt();
-        for i in 0..q {
-            w[i * r + c] = vecs[i * q + j] * sc;
-        }
-    }
-    (w, r)
-}
-
-fn deflate(v0: &[f64], x: &mut [f64], p: usize) {
-    let d = gram(v0, 1, x, p);
-    x.par_chunks_mut(p).zip(v0.par_iter()).with_min_len(MIN_ROWS).for_each(|(row, &v)| {
-        for (a, &dd) in row.iter_mut().zip(&d) {
-            *a -= dd * v;
-        }
-    });
-}
-
-fn normal(rng: &mut ChaCha8Rng) -> f64 {
+pub(crate) fn normal(rng: &mut ChaCha8Rng) -> f64 {
     let (u1, u2): (f64, f64) = (1.0 - rng.random::<f64>(), rng.random::<f64>());
     (-2.0 * u1.ln()).sqrt() * (std::f64::consts::TAU * u2).cos()
-}
-
-/// Block LOBPCG for the largest eigenpairs of `D^-1/2 A D^-1/2` orthogonal to `D^1/2 1`.
-fn lobpcg_layout(graph: &Csr, isd: &[f64], deg: &[f64], dim: usize, seed: u64) -> Result<Vec<f64>, InitError> {
-    let n = graph.n;
-    let p = dim + 4;
-    let mut w = vec![0.0f64; graph.nnz()];
-    for i in 0..n {
-        for q in graph.indptr[i]..graph.indptr[i + 1] {
-            w[q] = graph.data[q] as f64 * isd[i] * isd[graph.indices[q] as usize];
-        }
-    }
-    let m = Norm { g: graph, w };
-    let tn = deg.iter().sum::<f64>().sqrt();
-    let v0: Vec<f64> = deg.iter().map(|d| d.sqrt() / tn).collect();
-
-    let mut rng = ChaCha8Rng::seed_from_u64(seed);
-    let mut x: Vec<f64> = (0..n * p).map(|_| normal(&mut rng)).collect();
-    deflate(&v0, &mut x, p);
-    // orthonormalise and Rayleigh-Ritz on the start block
-    let (wt, r) = svqb_weights(&gram_sym(&x, &x, p), p);
-    debug_assert_eq!(r, p);
-    x = mul_small(&x, p, &wt, r);
-    let mut mx = m.apply(&x, p);
-    let (mut theta, mut xp) = ritz(&gram_sym(&x, &mx, p), p);
-    x = mul_small(&x, p, &xp, p);
-    mx = mul_small(&mx, p, &xp, p);
-    xp.clear();
-    let mut pdir: Option<(Vec<f64>, Vec<f64>)> = None;
-    let mut best = f64::INFINITY;
-    for it in 0..MAX_ITER {
-        if it > 0 && it % 25 == 0 {
-            // refresh: re-orthonormalise X and recompute M X to stop recurrence drift
-            deflate(&v0, &mut x, p);
-            let (wt, r) = svqb_weights(&gram_sym(&x, &x, p), p);
-            if r == p {
-                x = mul_small(&x, p, &wt, r);
-                mx = m.apply(&x, p);
-                let (th, y) = ritz(&gram_sym(&x, &mx, p), p);
-                theta = th;
-                x = mul_small(&x, p, &y, p);
-                mx = mul_small(&mx, p, &y, p);
-            }
-        }
-        // residual R = M X - X theta
-        let mut res = vec![0.0f64; n * p];
-        res.par_chunks_mut(p).zip(x.par_chunks(p)).zip(mx.par_chunks(p)).with_min_len(MIN_ROWS).for_each(|((r, xr), mr)| {
-            for c in 0..p {
-                r[c] = mr[c] - xr[c] * theta[c];
-            }
-        });
-        deflate(&v0, &mut res, p);
-        let rg = gram_sym(&res, &res, p);
-        let norms: Vec<f64> = (0..p).map(|c| rg[c * p + c].sqrt()).collect();
-        let worst = norms[..dim].iter().cloned().fold(0.0, f64::max);
-        best = best.min(worst);
-        if worst <= TOL {
-            best = worst;
-            break;
-        }
-        // normalise residual columns
-        res.par_chunks_mut(p).with_min_len(MIN_ROWS).for_each(|row| {
-            for (a, &nr) in row.iter_mut().zip(&norms) {
-                if nr > 1e-300 {
-                    *a /= nr;
-                }
-            }
-        });
-        let mr = m.apply(&res, p);
-        let (s, ms, nb) = match &pdir {
-            None => (hcat(&[&x, &res], p), hcat(&[&mx, &mr], p), 2),
-            Some((pd, mpd)) => (hcat(&[&x, &res, pd], p), hcat(&[&mx, &mr, mpd], p), 3),
-        };
-        let q = nb * p;
-        let (wt, r) = svqb_weights(&gram_sym(&s, &s, q), q);
-        let t = gram_sym(&s, &ms, q);
-        // T' = W^T T W
-        let tw = {
-            let mut o = vec![0.0f64; q * r];
-            for i in 0..q {
-                for k in 0..q {
-                    for c in 0..r {
-                        o[i * r + c] += t[i * q + k] * wt[k * r + c];
-                    }
-                }
-            }
-            o
-        };
-        let mut tp = vec![0.0f64; r * r];
-        for a in 0..r {
-            for i in 0..q {
-                for c in 0..r {
-                    tp[a * r + c] += wt[i * r + a] * tw[i * r + c];
-                }
-            }
-        }
-        let (vals, vecs) = eigh(&tp, r);
-        // top p eigenpairs, descending; C = W Y (q x p)
-        let mut cmat = vec![0.0f64; q * p];
-        for c in 0..p {
-            let col = r - 1 - c;
-            theta[c] = vals[col];
-            for i in 0..q {
-                cmat[i * p + c] = (0..r).map(|a| wt[i * r + a] * vecs[a * r + col]).sum();
-            }
-        }
-        // P_new = (R, P) part of S C; X_new = P_new + X C_X (S has X in its first p columns)
-        let mut cp = cmat.clone();
-        cp[..p * p].iter_mut().for_each(|v| *v = 0.0);
-        let cx = &cmat[..p * p];
-        let rest = |b: &[f64], bx: &[f64]| -> (Vec<f64>, Vec<f64>) {
-            let pn = mul_small_cols(b, q, p, &cp);
-            let mut xn = mul_small(bx, p, cx, p);
-            xn.par_iter_mut().zip(pn.par_iter()).for_each(|(a, b)| *a += b);
-            (pn, xn)
-        };
-        let (pn, xn) = rest(&s, &x);
-        let (mpn, mxn) = rest(&ms, &mx);
-        x = xn;
-        mx = mxn;
-        pdir = Some((pn, mpn));
-    }
-    if best > ACCEPT_TOL {
-        return Err(InitError::NoConvergence { residual: best });
-    }
-    Ok((0..n).flat_map(|i| (0..dim).map(move |c| (i, c))).map(|(i, c)| x[i * p + c]).collect())
-}
-
-/// Rayleigh-Ritz on a symmetric `p x p` matrix: eigenvalues descending, eigenvectors as columns (row-major).
-fn ritz(t: &[f64], p: usize) -> (Vec<f64>, Vec<f64>) {
-    let (vals, vecs) = eigh(t, p);
-    let theta = (0..p).map(|c| vals[p - 1 - c]).collect();
-    let mut y = vec![0.0f64; p * p];
-    for c in 0..p {
-        for i in 0..p {
-            y[i * p + c] = vecs[i * p + (p - 1 - c)];
-        }
-    }
-    (theta, y)
 }
 
 /// umap-learn's `noisy_scale_coords(max_coord=10, noise=1e-4)` on a row-major `n x dim` embedding, in place:
