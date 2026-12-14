@@ -6,6 +6,7 @@ use crate::init::{rescale_init, try_spectral_init, InitError};
 use crate::sgd::{default_n_epochs, optimize_layout, Mode, SgdParams};
 use rand::{Rng, SeedableRng};
 use rand_chacha::ChaCha8Rng;
+use std::time::Instant;
 
 /// Starting layout of the SGD.
 #[derive(Clone, Debug)]
@@ -95,11 +96,31 @@ fn random_init(n: usize, dim: usize, seed: u64) -> Vec<f32> {
 /// UMAP layout of `n` cells from kNN arrays `knn_idx`/`knn_dist` (`n * k`, row-major, each row self first at
 /// distance 0, then neighbours ascending; scanpy/cellNeighbors order). Returns `n * n_components` values.
 pub fn fit(knn_idx: &[u32], knn_dist: &[f32], n: usize, k: usize, p: &UmapParams) -> Result<Vec<f32>, UmapError> {
+    fit_timed(knn_idx, knn_dist, n, k, p).map(|r| r.embedding)
+}
+
+/// What [`fit_timed`] returns: the layout, the curve parameters used and the seconds spent in each stage.
+#[derive(Clone, Debug)]
+pub struct FitReport {
+    pub embedding: Vec<f32>,
+    pub a: f32,
+    pub b: f32,
+    pub n_epochs: usize,
+    pub graph_s: f64,
+    pub init_s: f64,
+    pub sgd_s: f64,
+}
+
+/// Same as [`fit`], with the stage timings and the a, b and epochs actually used.
+pub fn fit_timed(knn_idx: &[u32], knn_dist: &[f32], n: usize, k: usize, p: &UmapParams) -> Result<FitReport, UmapError> {
+    let t0 = Instant::now();
     let dim = p.n_components;
     if dim == 0 {
         return Err(UmapError::BadInput("n_components is 0".into()));
     }
     let graph = fuzzy_simplicial_set(knn_idx, knn_dist, n, k, &p.graph)?;
+    let graph_s = t0.elapsed().as_secs_f64();
+    let t1 = Instant::now();
     let (a, b) = match (p.a, p.b) {
         (Some(a), Some(b)) => (a, b),
         (None, None) => {
@@ -127,8 +148,10 @@ pub fn fit(knn_idx: &[u32], knn_dist: &[f32], n: usize, k: usize, p: &UmapParams
             }
         },
     };
+    let init_s = t1.elapsed().as_secs_f64();
+    let n_epochs = p.n_epochs.unwrap_or_else(|| default_n_epochs(n));
     let sgd = SgdParams {
-        n_epochs: p.n_epochs.unwrap_or_else(|| default_n_epochs(n)),
+        n_epochs,
         learning_rate: p.learning_rate,
         negative_sample_rate: p.negative_sample_rate,
         repulsion_strength: p.repulsion_strength,
@@ -136,6 +159,7 @@ pub fn fit(knn_idx: &[u32], knn_dist: &[f32], n: usize, k: usize, p: &UmapParams
         mode: p.mode,
         rounds: p.rounds,
     };
+    let t2 = Instant::now();
     optimize_layout(&mut emb, n, dim, &graph, a, b, &sgd);
-    Ok(emb)
+    Ok(FitReport { embedding: emb, a, b, n_epochs, graph_s, init_s, sgd_s: t2.elapsed().as_secs_f64() })
 }

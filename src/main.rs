@@ -1,0 +1,148 @@
+//! `umapx`: UMAP layout from precomputed kNN `.npy` arrays. One JSON line with timings goes to stdout.
+
+use clap::{Parser, ValueEnum};
+use std::path::PathBuf;
+use std::time::Instant;
+use umapx::npy;
+use umapx::sgd::Mode;
+use umapx::{fit_timed, Init, UmapParams};
+
+#[derive(Clone, Copy, ValueEnum)]
+enum ModeArg {
+    Parallel,
+    Deterministic,
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+enum InitArg {
+    Spectral,
+    Random,
+}
+
+/// UMAP layout (2-D) from a kNN graph with each cell first in its own row (scanpy / cellNeighbors order).
+#[derive(Parser)]
+#[command(version, about)]
+struct Cli {
+    /// kNN indices, n x k, int32/uint32/int64, C order, self first
+    #[arg(long)]
+    knn_idx: PathBuf,
+    /// kNN distances, n x k, float32/float64, C order, self first
+    #[arg(long)]
+    knn_dist: PathBuf,
+    /// Starting layout, n x 2 float32/float64 (used as is; overrides --init-kind)
+    #[arg(long)]
+    init: Option<PathBuf>,
+    /// Output layout, n x 2 float32 .npy
+    #[arg(short, long)]
+    output: PathBuf,
+    #[arg(long, default_value_t = 0.1)]
+    min_dist: f64,
+    #[arg(long, default_value_t = 1.0)]
+    spread: f64,
+    /// Curve parameter a (give with --b); default: fitted from min-dist and spread
+    #[arg(long, requires = "b")]
+    a: Option<f32>,
+    /// Curve parameter b (give with --a)
+    #[arg(long, requires = "a")]
+    b: Option<f32>,
+    /// Default: 500 up to 10 000 cells, 200 above
+    #[arg(long)]
+    epochs: Option<usize>,
+    #[arg(long, default_value_t = 0)]
+    seed: u64,
+    #[arg(long, value_enum, default_value = "deterministic")]
+    mode: ModeArg,
+    #[arg(long, value_enum, default_value = "spectral")]
+    init_kind: InitArg,
+    /// Size of the rayon global pool (default: all cores)
+    #[arg(long)]
+    threads: Option<usize>,
+}
+
+fn run(c: &Cli) -> Result<String, Box<dyn std::error::Error>> {
+    let t0 = Instant::now();
+    if let Some(t) = c.threads {
+        if t == 0 {
+            return Err("--threads must be at least 1".into());
+        }
+        rayon::ThreadPoolBuilder::new()
+            .num_threads(t)
+            .build_global()?;
+    }
+    let idx = npy::read(&c.knn_idx)?;
+    let dist = npy::read(&c.knn_dist)?;
+    let (n, k) = idx.dims2()?;
+    if dist.dims2()? != (n, k) {
+        return Err(format!(
+            "knn-dist shape {:?} differs from knn-idx shape {:?}",
+            dist.shape, idx.shape
+        )
+        .into());
+    }
+    let knn_idx = idx.to_u32()?;
+    let knn_dist = dist.to_f32()?;
+    if let Some(&bad) = knn_idx.iter().find(|&&v| v as usize >= n) {
+        return Err(format!("knn index {bad} out of range for n = {n}").into());
+    }
+    let init = match &c.init {
+        Some(p) => {
+            let a = npy::read(p)?;
+            if a.dims2()? != (n, 2) {
+                return Err(format!("init shape {:?}, expected [{n}, 2]", a.shape).into());
+            }
+            Init::Given(a.to_f32()?)
+        }
+        None => match c.init_kind {
+            InitArg::Spectral => Init::Spectral,
+            InitArg::Random => Init::Random,
+        },
+    };
+    let mode = match c.mode {
+        ModeArg::Parallel => Mode::Parallel,
+        ModeArg::Deterministic => Mode::Deterministic,
+    };
+    let p = UmapParams {
+        min_dist: c.min_dist,
+        spread: c.spread,
+        a: c.a,
+        b: c.b,
+        n_epochs: c.epochs,
+        seed: c.seed,
+        mode,
+        init,
+        ..UmapParams::default()
+    };
+    let load_s = t0.elapsed().as_secs_f64();
+    let r = fit_timed(&knn_idx, &knn_dist, n, k, &p)?;
+    npy::write_f32(&c.output, &r.embedding, &[n, 2])?;
+    let mode_s = match c.mode {
+        ModeArg::Parallel => "parallel",
+        ModeArg::Deterministic => "deterministic",
+    };
+    Ok(format!(
+        "{{\"graph_s\":{:.6},\"init_s\":{:.6},\"sgd_s\":{:.6},\"load_s\":{:.6},\"total\":{:.6},\"a\":{:e},\"b\":{:e},\"epochs\":{},\"n\":{},\"k\":{},\"threads\":{},\"mode\":\"{}\"}}",
+        r.graph_s,
+        r.init_s,
+        r.sgd_s,
+        load_s,
+        t0.elapsed().as_secs_f64(),
+        r.a,
+        r.b,
+        r.n_epochs,
+        n,
+        k,
+        rayon::current_num_threads(),
+        mode_s
+    ))
+}
+
+fn main() {
+    let cli = Cli::parse();
+    match run(&cli) {
+        Ok(line) => println!("{line}"),
+        Err(e) => {
+            eprintln!("umapx: {e}");
+            std::process::exit(1);
+        }
+    }
+}

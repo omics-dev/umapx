@@ -12,3 +12,8 @@ rayon = "1"
 faer = "0.24"
 rand = "0.9"
 rand_chacha = "0.9"
+clap = { version = "4", features = ["derive"] }
+
+[[bin]]
+name = "umapx"
+path = "src/main.rs"
