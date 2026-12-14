@@ -26,6 +26,11 @@ sys.path.insert(0, LIB_DIR)
 import numpy as np  # noqa: E402
 import umap_rs_eval_lib as L  # noqa: E402
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import peakmem  # noqa: E402
+
+L.run_proc = peakmem.run_proc  # per-process peak RSS via GNU time; the lib's fork + wait4 reads the driver's peak
+
 ap = argparse.ArgumentParser()
 ap.add_argument("--bin", default=str(TMP / "cargo-target-umapx-cli" / "release" / "umapx"))
 ap.add_argument("--threads", type=int, default=16)

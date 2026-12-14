@@ -48,7 +48,7 @@ fit; umap-rs own timer); wall times including umap-learn's import and JIT are 17
   umap-rs uses a=1.2964, b=0.9806 and a=0.9313, b=0.9007; unpatched umap-rs collapses (trust 0.71).
 - bmmc69k (69,243 cells, one run per tool, wall s): umapx-det 6.8, umapx-par 3.7, learn-unseeded 25.7,
   learn-seeded 64.4, rs-random 4.0, rs-pca 3.7.
-- Peak RSS from the helper library is not usable (every tool reads 750-815 MB, the forked parent's peak).
+- Peak RSS per process: see "Peak memory" below (umapx 2-4 MB / 1000 cells, umap-learn 10-42).
 
 ## Quality (mean over 3 runs; run before the init speedup, after the `fix(sgd)` round-assignment change, see "SGD quality investigation")
 
@@ -106,8 +106,59 @@ bmmc69k (n=69 243, one run each, seed 0):
 | rs-random | 3.4 | 3.3 | 0.2653 |
 | rs-pca | 3.5 | 3.5 | 0.3558 |
 
-Peak RSS from the lib (`wait4` ru_maxrss) is not usable: a forked child reports at least its parent's peak (the Python
-driver, about 750 MB), so every tool reads 750-815 MB. Not reported as a result.
+## Peak memory
+
+Method. The lib's `run_proc` forks from the Python driver (about 750 MB) and its `ru_maxrss` starts from the parent's
+peak, so it read 750-815 MB for every tool (and the earlier 616 MB for umapx-det was just that artefact). `tools/peakmem.py`
+instead runs every tool as `/usr/bin/time -v TOOL ...` (GNU time is a tiny process that forks and execs the tool, so the
+`wait4` rusage, "Maximum resident set size", covers the tool and its reaped descendants only). `tools/regression.py` and
+`tools/memory.py` both use it (they replace the lib's `run_proc`; the lib is not edited, so `run_learn` / `run_rs` use the
+fix too). umap-learn's numba threads are in-process, so its peak includes the interpreter, numba and the warm-up.
+
+Checks (`python -I tools/peakmem.py --selftest`): an empty Python reads 8 MB; Python+numpy allocating 100 / 500 MB reads
+123 / 523 MB, identical in 3 repeats; with the driver itself holding 800 MB a trivial child still reads 8 MB.
+
+Run (about 10 min; seed 0, 16 threads, k=16, min_dist 0.1, umap-learn spectral init, umap-rs patched with pca init):
+
+    CARGO_TARGET_DIR=$TMPDIR/cargo-target-umapx-mem cargo build --release --offline
+    NUMBA_CACHE_DIR=$TMPDIR/umaprs/numba-cache /scratch/local/nano/home/bioinfo/scdeeptools/.venv/bin/python -I tools/memory.py
+
+Peak RSS in MB (two independent runs; per 1000 cells uses the mean):
+
+| dataset (cells) | tool | run 1 | run 2 | MB / 1000 cells |
+|---|---|---|---|---|
+| brain10k (10 043) | umapx-det | 35 | 35 | 3.5 |
+| brain10k | umapx-par | 27 | 22 | 2.4 |
+| brain10k | learn-seeded | 422 | 420 | 41.9 |
+| brain10k | learn-unseeded | 428 | 429 | 42.6 |
+| brain10k | rs-pca | 35 | 34 | 3.4 |
+| bmmc (19 999) | umapx-det | 65 | 71 | 3.4 |
+| bmmc | umapx-par | 39 | 40 | 2.0 |
+| bmmc | learn-seeded | 445 | 446 | 22.3 |
+| bmmc | learn-unseeded | 451 | 452 | 22.6 |
+| bmmc | rs-pca | 57 | 53 | 2.8 |
+| bmmc69k (69 243) | umapx-det | 241 | 250 | 3.5 |
+| bmmc69k | umapx-par | 147 | 147 | 2.1 |
+| bmmc69k | learn-seeded | 658 | 659 | 9.5 |
+| bmmc69k | learn-unseeded | 662 | 663 | 9.6 |
+| bmmc69k | rs-pca | 173 | 174 | 2.5 |
+
+Repeat spread: umap-learn within 1 MB; umapx and umap-rs within 5 % at 69k, a few MB (up to 20 % of 27-40 MB) on the
+small sets, where thread-local allocator arenas matter. umap-learn has a fixed floor of about 400 MB (interpreter, numba,
+sklearn) so its per-cell figure only becomes comparable at 69k; the marginal cost 10k to 69k is about 4 MB / 1000 cells.
+
+umapx-det vs umapx-par: the real difference is 1.4-1.7x (+99 MB at 69k), not lower. The deterministic SGD keeps, per round,
+a copy of the edges plus per-vertex incidence lists and per-edge displacement buffers; parallel mode keeps one edge list.
+
+Estimate from the code (`src/sgd.rs`; m = retained edges, about the symmetrised graph's nnz, not measured; dim 2): `Edge` is 56 bytes (id, head, tail, four f64 counters, flag). Parallel: 56 m. Deterministic, steady state per
+edge: 56 (edge) + 8 (head_idx, tail_idx) + 16 (dh, da, f32 x dim x 2) = 80 m, plus four pointer arrays of n+1 usize per
+round: 2 x 8 n x 16 rounds = 256 n bytes (0.26 MB / 1000 cells, 18 MB at 69k). At setup the original edge vector and the
+per-round copies coexist, so the peak is about 112 m + the graph. The 99 MB gap at 69k matches this order of magnitude.
+Not measured separately: spectral init allocates, in f64, a few n x (dim+4) blocks (X, MX, residuals, packed copies;
+n x 6 x 8 = 48 B / cell each, tens of MB at 69k at most) and the CSR graph costs about 8 B per nonzero plus 8 B per row; both
+are below the SGD structures. The displacement buffers `dh`/`da` (16 B per edge, about 25 MB at 69k) are the only
+"large per-round buffers" and could be shared across rounds (one scratch of the largest round's size), and the
+`edges` vector could be released while the rounds are built (drop the 56 m double-count); together roughly 70 m bytes of the 112 m setup peak (estimate, not tried). `src/sgd.rs` was not changed.
 
 ## Determinism
 
@@ -233,4 +284,5 @@ Reproduce: `cargo build --release --offline --examples` then, from `$TMPDIR/umap
    sweeps in `src/lobpcg.rs` (same iterations and eigenvectors; `examples/init_bench.rs` times it): spectral init alone,
    median of 7 on a loaded 128-core machine, 10 043 / 19 999 / 69 243 rows: 0.78-0.80 / 0.60-0.65 / 2.1-2.2 s before,
    0.17 / 0.14-0.16 / 0.43-0.51 s after. The end-to-end tables above predate this change.
-3. RSS numbers from the lib are unusable (see above).
+3. Memory: deterministic mode costs 1.4-1.7x the parallel peak (see "Peak memory"); sharing the displacement buffers and
+   freeing the source edge vector while the rounds are built would cut it, not done.
