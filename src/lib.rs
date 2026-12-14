@@ -3,3 +3,6 @@ pub mod curve;
 pub mod graph;
 pub mod init;
 pub mod sgd;
+pub mod umap;
+
+pub use umap::{fit, Init, UmapError, UmapParams};
