@@ -115,8 +115,8 @@ pub struct FitReport {
 pub fn fit_timed(knn_idx: &[u32], knn_dist: &[f32], n: usize, k: usize, p: &UmapParams) -> Result<FitReport, UmapError> {
     let t0 = Instant::now();
     let dim = p.n_components;
-    if dim == 0 {
-        return Err(UmapError::BadInput("n_components is 0".into()));
+    if dim == 0 || dim > crate::sgd::MAX_DIM {
+        return Err(UmapError::BadInput(format!("n_components is {dim}, must be in 1..={}", crate::sgd::MAX_DIM)));
     }
     let graph = fuzzy_simplicial_set(knn_idx, knn_dist, n, k, &p.graph)?;
     let graph_s = t0.elapsed().as_secs_f64();

@@ -156,3 +156,33 @@ fn cli_end_to_end() {
     assert!(!o.status.success());
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+#[test]
+fn cli_n_components() {
+    let dir = std::env::temp_dir().join(format!("umapx_cli_nc_{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let (n, _) = make(&dir);
+    for d in [1usize, 3, 4] {
+        let ds = d.to_string();
+        let o = run(&dir, "o.npy", &["--n-components", &ds, "--threads", "2"]);
+        assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+        let line = String::from_utf8(o.stdout).unwrap();
+        assert!(line.contains(&format!("\"n_components\":{d}")), "{line}");
+        let a = npy::read(&dir.join("o.npy")).unwrap();
+        assert_eq!(a.dims2().unwrap(), (n, d));
+        let av = a.to_f32().unwrap();
+        assert!(av.iter().all(|v| v.is_finite()));
+        // an n x d init is accepted, an n x 2 one is not (unless d == 2)
+        npy::write_f32(&dir.join("init.npy"), &av, &[n, d]).unwrap();
+        let o = run(&dir, "p.npy", &["--n-components", &ds, "--init", dir.join("init.npy").to_str().unwrap()]);
+        assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+        assert_eq!(npy::read(&dir.join("p.npy")).unwrap().dims2().unwrap(), (n, d));
+        let o = run(&dir, "q.npy", &["--init", dir.join("init.npy").to_str().unwrap()]);
+        assert!(!o.status.success() && String::from_utf8_lossy(&o.stderr).contains("init shape"));
+    }
+    for bad in ["0", "17"] {
+        let o = run(&dir, "r.npy", &["--n-components", bad]);
+        assert!(!o.status.success() && String::from_utf8_lossy(&o.stderr).contains("n_components"), "{bad}");
+    }
+    std::fs::remove_dir_all(&dir).unwrap();
+}
