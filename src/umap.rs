@@ -2,8 +2,9 @@
 
 use crate::curve::find_ab_params;
 use crate::graph::{fuzzy_simplicial_set, GraphError, GraphParams};
-use crate::init::{rescale_init, try_spectral_init, InitError};
-use crate::sgd::{default_n_epochs, optimize_layout, Mode, SgdParams};
+use crate::init::{rescale_init, try_spectral_init_placed, InitError};
+use crate::validate::{drop_isolated, isolated_vertices, nonfinite_rows, validate_knn, KnnError};
+use crate::sgd::{default_n_epochs, optimize_layout, Mode, SgdParams, MAX_DIM};
 use rand::{Rng, SeedableRng};
 use rand_chacha::ChaCha8Rng;
 use std::time::Instant;
@@ -11,8 +12,9 @@ use std::time::Instant;
 /// Starting layout of the SGD.
 #[derive(Clone, Debug)]
 pub enum Init {
-    /// umap-learn's default: spectral layout, scaled to +-10 with 1e-4 noise. Falls back to `Random` (with a
-    /// warning on stderr) if the graph has too many components or the eigensolver fails.
+    /// umap-learn's default: spectral layout, scaled to +-10 with 1e-4 noise. With more than `2 * n_components`
+    /// connected components they are placed on a size-ordered grid (or from `component_centroids`). Falls back to
+    /// `Random` (with a warning on stderr) if the eigensolver fails or the graph is too small.
     Spectral,
     /// Uniform in [-10, 10], seeded.
     Random,
@@ -40,6 +42,10 @@ pub struct UmapParams {
     pub rounds: usize,
     pub init: Init,
     pub graph: GraphParams,
+    /// Optional data centroid of each connected component (row-major, one row per component in
+    /// [`crate::init::connected_components`] label order, isolated vertices excluded), used by `Init::Spectral` to
+    /// place the components when there are more than `2 * n_components` of them. `None`: a size-ordered grid.
+    pub component_centroids: Option<Vec<f32>>,
 }
 
 impl Default for UmapParams {
@@ -60,6 +66,7 @@ impl Default for UmapParams {
             rounds: s.rounds,
             init: Init::Spectral,
             graph: GraphParams::default(),
+            component_centroids: None,
         }
     }
 }
@@ -68,13 +75,16 @@ impl Default for UmapParams {
 pub enum UmapError {
     Graph(GraphError),
     Init(InitError),
-    /// `Init::Given` has the wrong length, or `n_components` is 0.
+    /// The kNN arrays are malformed, see [`validate_knn`].
+    Knn(KnnError),
+    /// `Init::Given` has the wrong length or non-finite values, or `n_components` is 0 or too large.
     BadInput(String),
 }
 
 impl std::fmt::Display for UmapError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
+            Self::Knn(e) => write!(f, "knn: {e}"),
             Self::Graph(e) => write!(f, "graph: {e}"),
             Self::Init(e) => write!(f, "init: {e:?}"),
             Self::BadInput(s) => write!(f, "bad input: {s}"),
@@ -109,6 +119,8 @@ pub struct FitReport {
     pub graph_s: f64,
     pub init_s: f64,
     pub sgd_s: f64,
+    /// Cells with no edge in the graph (ascending). Their embedding rows are NaN, like umap-learn's.
+    pub isolated: Vec<usize>,
 }
 
 /// Same as [`fit`], with the stage timings and the a, b and epochs actually used.
@@ -118,7 +130,33 @@ pub fn fit_timed(knn_idx: &[u32], knn_dist: &[f32], n: usize, k: usize, p: &Umap
     if dim == 0 {
         return Err(UmapError::BadInput("n_components is 0".into()));
     }
-    let graph = fuzzy_simplicial_set(knn_idx, knn_dist, n, k, &p.graph)?;
+    if dim > MAX_DIM {
+        return Err(UmapError::BadInput(format!("n_components {dim} is above the supported maximum {MAX_DIM}")));
+    }
+    validate_knn(knn_idx, knn_dist, n, k)?;
+    if let Init::Given(v) = &p.init {
+        if v.len() != n * dim {
+            return Err(UmapError::BadInput(format!("init has {} values, expected {}", v.len(), n * dim)));
+        }
+        if let Some(r) = nonfinite_rows(v, dim) {
+            return Err(UmapError::BadInput(format!("init has NaN or inf in {r}")));
+        }
+    }
+    if n == 1 {
+        // umap-learn returns the origin for a single cell
+        return Ok(FitReport { embedding: vec![0.0; dim], a: 0.0, b: 0.0, n_epochs: 0, graph_s: 0.0, init_s: 0.0, sgd_s: 0.0, isolated: vec![] });
+    }
+    let full = fuzzy_simplicial_set(knn_idx, knn_dist, n, k, &p.graph)?;
+    // Cells without an edge get a NaN row (umap-learn does the same); the layout of the others is computed
+    // without them, so that no NaN reaches the SGD (as a negative sample) or the component placement.
+    let isolated = isolated_vertices(&full);
+    let (graph, n_all, n) = if isolated.is_empty() {
+        (full, n, n)
+    } else {
+        let g = drop_isolated(&full, &isolated);
+        let m = g.n;
+        (g, n, m)
+    };
     let graph_s = t0.elapsed().as_secs_f64();
     let t1 = Instant::now();
     let (a, b) = match (p.a, p.b) {
@@ -129,19 +167,31 @@ pub fn fit_timed(knn_idx: &[u32], knn_dist: &[f32], n: usize, k: usize, p: &Umap
         }
         _ => return Err(UmapError::BadInput("give both a and b, or neither".into())),
     };
+    if n == 0 {
+        let embedding = vec![f32::NAN; n_all * dim];
+        return Ok(FitReport { embedding, a, b, n_epochs: 0, graph_s, init_s: 0.0, sgd_s: 0.0, isolated });
+    }
     let mut emb = match &p.init {
+        Init::Given(v) if isolated.is_empty() => v.clone(),
         Init::Given(v) => {
-            if v.len() != n * dim {
-                return Err(UmapError::BadInput(format!("init has {} values, expected {}", v.len(), n * dim)));
+            let mut skip = isolated.iter().peekable();
+            let mut kept = Vec::with_capacity(n * dim);
+            for (i, row) in v.chunks(dim).enumerate() {
+                if skip.peek() == Some(&&i) {
+                    skip.next();
+                } else {
+                    kept.extend_from_slice(row);
+                }
             }
-            v.clone()
+            kept
         }
         Init::Random => random_init(n, dim, p.seed),
-        Init::Spectral => match try_spectral_init(&graph, dim, p.seed) {
+        Init::Spectral => match try_spectral_init_placed(&graph, dim, p.seed, p.component_centroids.as_deref()) {
             Ok(mut v) => {
                 rescale_init(&mut v, n, dim, p.seed, true);
                 v
             }
+            Err(e @ InitError::BadCentroids(_)) => return Err(UmapError::Init(e)),
             Err(e) => {
                 eprintln!("umapx: spectral init failed ({e:?}); using a random init");
                 random_init(n, dim, p.seed)
@@ -161,5 +211,26 @@ pub fn fit_timed(knn_idx: &[u32], knn_dist: &[f32], n: usize, k: usize, p: &Umap
     };
     let t2 = Instant::now();
     optimize_layout(&mut emb, n, dim, &graph, a, b, &sgd);
-    Ok(FitReport { embedding: emb, a, b, n_epochs, graph_s, init_s, sgd_s: t2.elapsed().as_secs_f64() })
+    let sgd_s = t2.elapsed().as_secs_f64();
+    let embedding = if isolated.is_empty() {
+        emb
+    } else {
+        let mut full = vec![f32::NAN; n_all * dim];
+        let (mut skip, mut src) = (isolated.iter().peekable(), emb.chunks(dim));
+        for (i, row) in full.chunks_mut(dim).enumerate() {
+            if skip.peek() == Some(&&i) {
+                skip.next();
+            } else if let Some(s) = src.next() {
+                row.copy_from_slice(s);
+            }
+        }
+        full
+    };
+    Ok(FitReport { embedding, a, b, n_epochs, graph_s, init_s, sgd_s, isolated })
+}
+
+impl From<KnnError> for UmapError {
+    fn from(e: KnnError) -> Self {
+        Self::Knn(e)
+    }
 }
