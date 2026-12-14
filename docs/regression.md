@@ -103,8 +103,7 @@ Procrustes disparity between runs with the same seed (0 = identical):
 
 umapx a, b against umap-learn's `find_ab_params`: min_dist 0.4 a 0.7668737 / 0.7668736, b 1.2225636 / 1.2225638
 (relative difference 8e-8, 2e-7); min_dist 0.8 a 0.23206162 / 0.23206273, b 1.6812353 / 1.6812316 (relative difference
-4.8e-6, 2.2e-6; float32 storage alone would give about 1e-7, so the two curve fits differ in the sixth digit).
-layouts do not depend on that). umap-rs (both variants) uses a, b = 1.2964, 0.9806 for 0.4 and 0.9313, 0.9007 for 0.8:
+4.8e-6, 2.2e-6; float32 storage alone would give about 1e-7, so the two curve fits differ in the sixth digit). umap-rs (both variants) uses a, b = 1.2964, 0.9806 for 0.4 and 0.9313, 0.9007 for 0.8:
 wrong. The `asis` build collapses (trust 0.71, silhouette negative); the `fixed` build looks fine on metrics but its
 curve is not the requested one.
 
