@@ -1,2 +1,4 @@
 /target
 Cargo.lock
+# symlink to ../scdeeptools/data (datasets, inventory in data/README.md there); worktrees get the same symlink
+/data
