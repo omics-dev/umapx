@@ -212,6 +212,77 @@ this synthetic data (dense interpolations, many near-duplicates) exaggerates a p
 many incident edges collects all their displacements within one round). On the real bmmc69k deterministic equals umap-learn
 within its seed noise (docs/regression.md). Real-data quality above 69k could not be measured: no larger real set exists locally.
 
+## Deterministic quality gap at 500k and 1M: cause and fix (branch `fix-det-scale`)
+
+Setup: same graph, same init file (the spectral layout saved once with `--epochs 0` and passed with `--init`), SGD seed 0 unless
+noted, knn_pres on all cells, trust on 2000 query cells. Inputs in `$TMPDIR/umapx-bigdata/{synth_500k,synth_1M}` (same recipe
+as above: `gen.py`, `knn.py` with seed 0). Experiments used temporary env knobs in `src/sgd.rs` (rounds, per-vertex damping,
+round assignment, epoch checkpoints); they are not in the commit.
+
+**Cause.** In a symmetric graph every pair `(i, j)` has two directed edges, `i -> j` and `j -> i`. The round of an edge was the
+rank of its tail in its head's list (`t % rounds`). Mutual near neighbours have similar ranks in each other's lists, so the two
+directions of a pair were very often in the same round, and both were stepped from the same round-start positions
+(Jacobi): the pair got twice the attraction step computed for the old distance, where serial order and umap-learn recompute
+it after the first step. This overshoots, mostly early (large learning rate), and the coarse arrangement lags behind.
+Rounds alone do not remove it (rank-`t` edges of all heads stay in round `t` whatever the round count above 19).
+
+Experiments (500k, knn_pres; serial = `--mode parallel --threads 1`, i.e. umap-learn's edge order, 227 s):
+
+| run | knn_pres |
+|---|---|
+| parallel, 128 / 8 / 1 threads (seed 0); 128 threads seeds 1, 2 | 0.4311 / 0.4306 / 0.4299; 0.4306, 0.4296 |
+| deterministic old, 16 rounds seeds 0, 1, 2 | 0.4250, 0.4253, 0.4258 |
+| deterministic old, 1 / 4 / 16 / 64 / 256 rounds | 0.3586 / 0.4179 / 0.4250 / 0.4270 / 0.4281 |
+| old, 16 rounds, per-vertex displacement sum scaled by `m^-p` (m = edges colliding on the vertex), p = 0.25 / 0.5 / 0.75 / 1 | 0.4258 / 0.4269 / 0.4240 / 0.4232 |
+| old, tails of backward edges (`head > tail`) shifted by 8 rounds of 16 | 0.4269 |
+| old, shifted by 16 of 32 / 12 of 24 / 20 of 64 / 32 of 64 rounds | 0.4293 / 0.4277 / 0.4312 / 0.4311 |
+| **forward / backward phases**, 16 / 20 / 24 / 32 rounds | 0.4290 / 0.4302 / 0.4298 / 0.4308 |
+
+Ruled out: hubs (symmetrised degree: mean 19.3, p99.9 46, max 85 at 500k, max 97 at 1M, so a head has about as many edges as
+rounds and the in-degree is not skewed; the 1M gap is not a hub effect); the epoch count and schedule (the gap is already there at epoch 25, 50 and 100: knn_pres of the
+checkpoints parallel 0.0024 / 0.0048 / 0.0134, deterministic 0.0017 / 0.0036 / 0.0103, i.e. a lagging arrangement, not a different optimum; the
+quality is only decided in the last epochs when the learning rate is small); the negative sampler (`draw` is shared by both
+modes through `edge_step`, and so is `Edge::plan`, so both draw the same number of negatives per epoch; the generator checked
+in numpy on 20M draws over 1M vertices: mean 20.00 per vertex, variance 19.99 against Poisson 20.00, min 3, max 47); chunk sizes and
+thresholds (the deterministic path has none; `Hogwild` chunking only exists in parallel mode); u32 sizes (below 2^32).
+A plain damping of colliding vertices is not a fix (+0.002 at best, not monotone in p).
+
+**Data dependence.** On a Gaussian mixture with a decaying PCA-like spectrum (30 clusters, 500k, 50-D; heavy hubs, max symmetrised degree 216) and on 30
+4-D Gaussian subspaces plus 5 % background (max degree 1043) the two modes are equal (knn_pres 0.0292 vs 0.0293 and 0.1008
+vs 0.1003; parallel vs deterministic), and on an isotropic mixture both are at noise level (0.0016): those layouts
+have no fine structure to lose. The gap needs data where the layout resolves fine local structure (SMOTE data, knn_pres 0.43 to 0.54),
+which is why it was invisible on bmmc69k and smaller sets. Not measured: any real data set above 69k.
+
+**Fix.** `src/sgd.rs`: the rounds are split in two phases, the first `rounds / 2` for the edges with `head < tail`, the rest for
+`head > tail`, each in the head's list order. The two directions of a pair are then never in the same round; a head still walks
+its list one edge per round. Default rounds 16 -> 20 (about 10 forward and 10 backward edges per head). Unit tests
+`pair_directions_are_in_different_rounds` (two rounds reproduce the serial step of a pair, by hand) and the rewritten
+`head_edges_follow_the_serial_order`; thread-count identity (`tests/sgd.rs`, `tests/scale.rs`) still passes, and 500k and 1M
+outputs are bit-identical between 64 and 16 threads.
+
+Results (seed 0, same init, 64 threads):
+
+| | knn_pres / trust 500k | knn_pres / trust 1M |
+|---|---|---|
+| deterministic before (16 rounds) | 0.4250 / 0.9904 | 0.5246 / 0.9870 |
+| deterministic after (20 rounds) | 0.4302 / 0.9935 | 0.5373 / 0.9907 |
+| parallel | 0.4311 / 0.9931 | 0.5405 / 0.9915 (second run 0.5407) |
+
+At 1M, 16 rounds with the split give 0.5352, 20: 0.5373, 32: 0.5373, 48: 0.5384, so about 0.003 (0.6 %) of the 0.016 gap remains and
+more rounds do not close it; I did not find what it is (candidates, not tested: negatives read the round-start positions, the
+order of edges within an epoch, breadth-first over ranks instead of head by head). 500k is within the seed noise of parallel (sd about 0.0006).
+
+Real data (3 seeds, 2 for bmmc69k; mean; umap-learn unseeded for comparison), deterministic old 16 rounds -> new 20 rounds:
+
+| set | knn_pres old -> new (umap-learn) | trust old -> new |
+|---|---|---|
+| brain10k | 0.2192 -> 0.2196 (0.2196) | 0.9319 -> 0.9318 (0.9320) |
+| bmmc | 0.2327 -> 0.2334 (0.2332) | 0.9850 -> 0.9850 (0.9851) |
+| bmmc69k | 0.1329 -> 0.1339 (0.1341) | 0.9848 -> 0.9851 (0.9852) |
+
+All within umap-learn's run-to-run sd (0.0006-0.0008). Time: SGD time and peak memory are unchanged within the (loaded-host) noise: 1M deterministic
+64 threads 37-54 s before/after in runs with other load, peak RSS 2500 MB (2527 MB before, 16 threads), 500k 1401 MB.
+
 ## umap-learn at 100k and 250k (single run, parallel, 16 numba threads, same kNN)
 
 | cells | warm fit s | wall s (incl. import and JIT) | peak MB | umapx-det total s / peak MB |
@@ -244,10 +315,12 @@ extrapolation is 10-30 min and tens of GB).
 
 1. Spectral init grows as n^1.55: 1.2 s (100k) to 42.8 s (1M), a third of the deterministic total (half of the parallel total) at 1M; the iteration count grows
    as n^0.6. A looser tolerance (1e-4) halves it (measured iterations and times above), more threads help only to about 64.
-   Fixed on branch `perf-init-scale` (multilevel start, tolerance 1e-5 from 100k cells, see "Faster spectral init"): 1M
+   Fixed (multilevel start, tolerance 1e-5 from 100k cells, see "Faster spectral init"): 1M
    6.7 s instead of 41 s; 1e-4 turned out to change the layout and was not adopted.
-2. Deterministic quality falls below parallel above 250k on the synthetic data (knn_pres -0.017, trust -0.004 at 1M); more
-   rounds do not help. Not explained, not fixed; check on a real data set above 100k when one exists.
+2. Deterministic quality fell below parallel above 250k on the synthetic data (knn_pres -0.017, trust -0.004 at 1M). Cause:
+   the two directions of a mutual pair were stepped in the same round (Jacobi). Fixed by splitting the rounds into forward and
+   backward phases (section "Deterministic quality gap"): 1M knn_pres 0.5246 -> 0.5373 (parallel 0.5405), 500k 0.4250 -> 0.4302 (0.4311);
+   about 0.003 at 1M remains, unexplained; check on a real data set above 100k when one exists. The table above is the pre-fix state.
 3. Deterministic mode costs 1.6x the memory and, at 16 threads, 1.1-1.7x the time of parallel mode (best runs) (SGD 80 s against 53 s at 1M; the
    host noise makes the time ratio rough).
 4. Fixed: silent `u32` wrap of edge ids above 2^32 - 1 edges (assert; test `index_limits_stop_at_u32`).
