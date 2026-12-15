@@ -4,6 +4,84 @@ Run on 2026-12-14/15, branch `verify-scale` (main plus `sgd::index_limits_ok`), 
 jobs ran during the measurements, load average 20-100, so times scatter by up to 50 %; the tables give the fastest of the
 repeats and say so). Raw lines and scripts stay out of the repo (`$TMPDIR/umapx-scale/`).
 
+**The next section ("Refreshed numbers", 2026-12-15, `main` 0787840) is the current state and the source of the README
+numbers. Every table and statement after it was measured on branches before the final changes (multilevel spectral init,
+20-round forward/backward deterministic SGD) and is history: the "Results" tables, the thread table and the exponents are
+pre-fix; the init and gap sections keep their own, dated experiments.**
+
+## Refreshed numbers (`main` 0787840, 2026-12-15)
+
+Same synthetic data as below (`$TMPDIR/umapx-bigdata/synth_{100k,250k,500k,1M}`: `X.npy`, `knn_idx.npy`, `knn_dist.npy`,
+pynndescent k = 16 incl. self; the files were still there, not regenerated; X of 100k / 250k / 500k verified equal to the
+first N rows of synth_1M). `umapx` release build of `main`, seed 0, min_dist 0.1, 200 epochs, k = 16, 16 threads, CLI
+JSON stage times, peak RSS from `tools/peakmem.py` (GNU time). Best of 3 at 100k, 250k, 500k and best of 2 at 1M (best =
+lowest total; the stage times and the peak are those of that run). Host shared: the load average at the start of each
+run was 16-29 (batch 18:31-18:44; one extra 1M pair at load 8 -> 19, below). Raw lines: `$TMPDIR/umapx-refresh/results.jsonl`.
+
+Deterministic (20 rounds, two phases), 16 threads:
+
+| cells | graph s | init s | SGD s | total s (all repeats) | peak MB | MB / 1000 cells | previous total s / peak MB (pre-fix, above) |
+|---|---|---|---|---|---|---|---|
+| 100k | 0.19 | 0.46 | 8.53 | 9.2 (10.2, 9.2, 10.2) | 342 | 3.4 | 12.2 / 325 |
+| 250k | 0.45 | 1.07 | 22.49 | 24.1 (24.6, 24.1, 24.9) | 762 | 3.1 | 30.8 / 795 |
+| 500k | 1.26 | 2.67 | 43.07 | 47.1 (47.5, 47.8, 47.1) | 1439 | 2.9 | 55.8 / 1448 |
+| 1M | 2.51 | 6.61 | 86.45 | 95.8 (99.2, 95.8; a third run at load 8-19: 97.7) | 2424 | 2.4 | 126.5 / 2527 |
+
+Parallel (Hogwild), 16 threads:
+
+| cells | graph s | init s | SGD s | total s (all repeats) | peak MB | MB / 1000 cells | previous total s / peak MB (pre-fix, above) |
+|---|---|---|---|---|---|---|---|
+| 100k | 0.20 | 0.46 | 3.89 | 4.6 (4.9, 4.6, 5.8) | 202 | 2.0 | 7.0 / 196 |
+| 250k | 0.71 | 1.02 | 13.83 | 15.6 (15.6, 16.2, 16.0) | 455 | 1.8 | 22.2 / 434 |
+| 500k | 1.53 | 2.58 | 28.06 | 32.3 (32.3, 32.3, 32.6) | 889 | 1.8 | 40.5 / 860 |
+| 1M | 3.98 | 7.14 | 58.19 | 69.5 (70.4, 69.5; a third run: 69.4) | 1609 | 1.6 | 116.8 / 1577 |
+
+Scaling exponents (log-log slope of the best runs: least-squares fit over the four sizes, and the 100k-to-1M endpoint
+slope; "previous" = the pre-fix deterministic table above, 100k-1M endpoints):
+
+| | deterministic fit / 100k-1M | previous deterministic | parallel fit / 100k-1M |
+|---|---|---|---|
+| total | 1.01 / 1.02 | 1.02 | 1.18 / 1.18 |
+| SGD | 1.00 / 1.01 | 0.89 | 1.17 / 1.18 |
+| spectral init | 1.16 / 1.15 | **1.55** | 1.20 / 1.19 |
+| graph | 1.14 / 1.11 | 0.7 (noisy) | 1.29 / 1.30 |
+
+The init no longer dominates: 7 s of 96 s at 1M deterministic (7 %; it was 34 %), 10 % of the
+parallel total (was 49 %). Total deterministic time is linear in n (n^1.02), and the deterministic SGD at 1M is 1.5x the
+parallel SGD (86 s against 58 s; 1.4x on the totals). Parallel mode scales as n^1.18 (cache misses on the layout array).
+Memory: deterministic 2.4-3.4 MB / 1000 cells, parallel 1.6-2.0, both decreasing slowly with n, unchanged from before
+(2527 -> 2424 MB at 1M).
+
+Threads (deterministic, seed 0; the 1M, 500k 4-thread runs at load 8-17): 4 threads 500k 147.2 s (init 7.1, SGD 137.3),
+16 threads 47.1 s (3.1x); 4 threads 1M 306.5 s (init 21.4, SGD 277.8), 16 threads 95.8 s (3.2x); previously 163.6 / 438 s
+at 4 threads. The 4-thread and 16-thread layouts are **byte-identical** at 500k (md5 `00c30575...`) and at 1M (md5
+`813b6378...`), so determinism across thread counts holds for the refreshed build at the sizes it was claimed for.
+
+Quality on the synthetic kNN (self-consistency only; `knn_pres` over all cells, `trust` k = 15 over the same random 2000-cell
+subsample for every layout, exact high-D ranks against all N cells; the script is `$TMPDIR/umapx-refresh/scripts/quality.py`,
+derived from the earlier `quality.py`; umap-learn not run at these sizes, see below), the layouts of the timing runs (seed 0):
+
+| cells | umapx-det knn_pres / trust | umapx-par knn_pres / trust | det - par knn_pres | earlier det / par (post-fix section below) |
+|---|---|---|---|---|
+| 500k | 0.4282 / 0.9929 | 0.4302 / 0.9933 | -0.0020 (-0.5 %) | 0.4302 / 0.9935 and 0.4311 / 0.9931 |
+| 1M | 0.5369 / 0.9884 | 0.5393 / 0.9893 | -0.0024 (-0.45 %) | 0.5373 / 0.9907 and 0.5405 / 0.9915 |
+
+- The deterministic gap to parallel stays at the size found after the fix: 0.002 at 500k and 0.0024 at 1M (the earlier
+  tables: 0.0009 and 0.0032), still unexplained, and smaller than before the fix (0.005 / 0.017).
+- **Lower than the earlier post-fix tables:** the `trust` at 1M is 0.9884 (det) / 0.9893 (par), i.e. 0.0023 / 0.0022 lower
+  than 0.9907 / 0.9915 from the `fix-det-scale` experiments, and 500k det knn_pres 0.4282 against 0.4302. Both modes
+  moved together and `knn_pres` at 1M did not move (0.5369 / 0.5393 against 0.5373 / 0.5405). The earlier runs started from
+  a saved init file (an older init, 64 threads) and the tables above show 1M `trust` ranging 0.9859-0.9911 with the init
+  alone (tight vs 1e-4, same SGD), and the layouts here are single seeds on a 2000-cell sample, so this is probably
+  noise, but it was not isolated: no run of the old and the new build on identical inputs was made at 1M. Flagged, not
+  resolved.
+- umap-learn was not run at 500k and 1M (the earlier single runs at 100k / 250k took 143 s / 250 s warm; not repeated).
+
+Not re-measured now, left as the earlier (2026-12-14/15) numbers below, with their dates: umap-learn at 100k / 250k;
+the 1-thread, 32-thread and 128-thread rows; determinism at 32 and 64 threads; the init-iteration, accuracy and init
+tables ("Spectral init at scale", "Faster spectral init"); quality at 100k and 250k; real-data quality above 69k does
+not exist.
+
 ## Data: synthetic, for timing and memory only
 
 The largest real prepared set is bmmc69k (69,243 cells); the other local sets are smaller (`scdeeptools/data/README.md`:
@@ -21,7 +99,7 @@ quality:
   multi-component spectral layout, no random-init fallback occurred in any run (stderr empty in all runs).
 * Graph edges after symmetrisation: 19,126,886 at 1M (19.1 per cell).
 
-## Results (umapx, seed 0, min_dist 0.1, 200 epochs, k = 16)
+## Results (HISTORY, pre-fix: 16 rounds, old init; superseded by "Refreshed numbers"; umapx, seed 0, min_dist 0.1, 200 epochs, k = 16)
 
 Deterministic (`--mode deterministic`, 16 rounds), 16 threads; peak RSS from `tools/peakmem.py` (GNU time):
 
@@ -62,7 +140,7 @@ cells deterministic) nothing is worse at scale.
 SGD is nearly linear in n (it is edges x epochs, 200 epochs at every size above 10k). The spectral init is the stage that
 grows faster than linear and is 34 % of the total at 1M (parallel mode: 49 %).
 
-## Spectral init at scale
+## Spectral init at scale (HISTORY, pre-fix: before the multilevel start; times and exponents are obsolete)
 
 `UMAPX_INIT_TRACE=1` prints the LOBPCG iterations (tolerance 1e-6 on the residual, converged every time; nothing fell back):
 
@@ -191,7 +269,7 @@ now the largest cost outside the solver.
   kept apart from the 16-thread one).
 * Parallel mode is Hogwild and not reproducible; not expected to be.
 
-## Quality on the synthetic data (self-consistency only)
+## Quality on the synthetic data (HISTORY, pre-fix: deterministic mode with 16 rounds; self-consistency only)
 
 Against the input kNN (the 15 non-self neighbours, which are pynndescent's, recall >= 0.99): `knn_pres` = mean fraction of
 them among the 15 nearest in 2-D (all cells); `trust` = trustworthiness, k = 15, over a random subsample of 2000 query cells
@@ -311,7 +389,7 @@ extrapolation is 10-30 min and tens of GB).
   at 10M cells), the parallel mode 1.6 KB. Sharing the displacement buffers across rounds and releasing the source edge
   vector (docs/regression.md, Concerns 3) would reduce this; not done.
 
-## Findings, in order of importance
+## Findings, in order of importance (as written on 2026-12-14/15; items 1 to 3 are updated by "Refreshed numbers": init n^1.16, 7 s at 1M, det 95.8 s vs par 69.5 s, memory ratio 1.5x)
 
 1. Spectral init grows as n^1.55: 1.2 s (100k) to 42.8 s (1M), a third of the deterministic total (half of the parallel total) at 1M; the iteration count grows
    as n^0.6. A looser tolerance (1e-4) halves it (measured iterations and times above), more threads help only to about 64.

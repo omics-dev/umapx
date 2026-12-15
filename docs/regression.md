@@ -1,8 +1,13 @@
 # umapx regression against umap-learn and umap-rs
 
-Run on 2026-12-14. umapx at the `feat-cli` commit, umap-learn 0.5.12, patched umap-rs 0.4.5 (`fixed` variant of the
-evaluation lib). The exact graph of the prepared stores (first 16 columns, self first), min_dist 0.1, spread 1, 16
-threads, seeds 0, 1, 2. 128-core host. Raw runs and the full report stay out of the repo (`$TMPDIR/umapx-reg/`).
+The first section ("Refreshed run on `main` 0787840", 2026-12-15) is the current one and the source of the README
+numbers. Everything after it is the history of earlier runs (2026-12-14, `feat-cli` and later commits) and is kept for
+the investigations; where its numbers differ from the refreshed section, the refreshed section wins.
+
+Setup of all runs: umap-learn 0.5.12, patched umap-rs 0.4.5 (`fixed` variant of the evaluation lib). The exact graph of
+the prepared stores (first 16 columns, self first), min_dist 0.1, spread 1, 16 threads, seeds 0, 1, 2. 128-core shared
+host. Raw runs and the full report stay out of the repo (`$TMPDIR/umapx-reg/`; the refreshed report was copied to
+`$TMPDIR/umapx-refresh/regression_report.md`).
 
 Commands:
 
@@ -20,12 +25,94 @@ umap-learn spectral init `random_state=seed` (single-threaded SGD); `learn-unsee
 three repeated runs); `rs-random` / `rs-pca` = patched umap-rs with random / PCA init. Quality: knn_pres, trust,
 purity_label, sil_label, sil_leiden (lib `quality`, all higher is better).
 
-## Final run on merged `main` (commit 8accdf3: 16-round deterministic SGD, fast spectral init)
+## Refreshed run on `main` 0787840 (2026-12-15)
+
+umapx at `main` 0787840: multilevel spectral init from 100k cells, 20-round forward/backward deterministic SGD,
+`validate_knn`, `n_components`, graph options. Nothing in this section predates those changes.
 
 Full suite, 16 threads, seeds 0-2, k=16, min_dist 0.1 (command: `python -I tools/regression.py --bin <release umapx>`,
-836 s). Supersedes the tables below where they differ; those were taken before the init speedup and, for the first
-version of this document, before the round-assignment fix. Times are `in-tool` seconds (umapx total; umap-learn warm
-fit; umap-rs own timer); wall times including umap-learn's import and JIT are 17-26 s on these sets.
+842 s). Load average (`uptime`, 1 / 5 / 15 min) at the start 13.6 / 14.2 / 13.2, at the end 20.7 / 18.8 / 17.4: a shared
+host, so the times below carry noise of tens of percent. Quality is the mean of the three seeds; times are `in-tool`
+seconds, mean of the three seeds (umapx total; umap-learn warm fit); wall times including umap-learn's import and JIT
+are 17-26 s on these sets. "Previous" = the old "Final run" at commit 8accdf3 (below, historic).
+
+| set | tool | knn_pres | trust | purity_label | in-tool s | previous in-tool s |
+|---|---|---|---|---|---|---|
+| brain10k | umapx-det | 0.2196 | 0.9318 | 0.8326 | 1.87 | 1.3 |
+| brain10k | umapx-par | 0.2200 | 0.9321 | 0.8331 | 1.21 | 0.7 |
+| brain10k | learn-seeded | 0.2175 | 0.9315 | 0.8336 | 6.35 | 6.2 |
+| brain10k | learn-unseeded | 0.2183 | 0.9316 | 0.8334 | 1.54 | 1.6 |
+| brain10k | rs-pca (patched) | 0.2229 | 0.9316 | 0.8328 | 0.85 | 0.5 |
+| bmmc | umapx-det | 0.2334 | 0.9850 | 0.7927 | 2.92 | 2.1 |
+| bmmc | umapx-par | 0.2329 | 0.9847 | 0.7930 | 1.43 | 1.1 |
+| bmmc | learn-seeded | 0.2324 | 0.9852 | 0.7946 | 11.66 | 11.4 |
+| bmmc | learn-unseeded | 0.2326 | 0.9851 | 0.7930 | 2.45 | 2.6 |
+| bmmc | rs-pca (patched) | 0.2351 | 0.9849 | 0.7928 | 1.28 | 0.9 |
+
+Quality against umap-learn's six runs (3 seeded + 3 unseeded; the range is min..max; sd of the three umapx seeds in the
+full report):
+
+| set | metric | umapx-det | umapx-par | umap-learn range |
+|---|---|---|---|---|
+| brain10k | knn_pres | 0.2196 | 0.2200 | 0.2171..0.2195 |
+| brain10k | trust | 0.9318 | 0.9321 | 0.9311..0.9323 |
+| brain10k | purity_label | **0.8326** | 0.8331 | 0.8332..0.8341 |
+| bmmc | knn_pres | 0.2334 | 0.2329 | 0.2318..0.2328 |
+| bmmc | trust | 0.9850 | **0.9847** | 0.9850..0.9854 |
+| bmmc | purity_label | 0.7927 | 0.7930 | 0.7912..0.7950 |
+
+- **Marginally outside the range (bold): brain10k det purity_label 0.8326 (range 0.8332..0.8341, -3.0 umap-learn sd,
+  0.0006 absolute; the previous run gave 0.8342, so the seed-to-seed spread of umapx itself, +-0.0010, covers it) and
+  bmmc par trust 0.9847 (range 0.9850..0.9854, -3.1 sd, 0.0003 absolute; the previous run gave 0.9850).** Both are
+  tiny, in the direction of "worse", and the criterion is strict (umap-learn's three-seed sd is 0.0001-0.0004; patched
+  umap-rs is flagged on the same purity metric at -2.4 sd). Not treated as a regression, but not hidden: the
+  deterministic mode's bmmc purity is also 0.0010 below the previous run's. The other metrics are inside the range or
+  above it (knn_pres above on both sets, better).
+- Determinism: umapx deterministic, same seed, bit-identical layout on rerun and between 4 and 16 threads on both sets
+  (Procrustes 3e-30 on brain10k, 1.3e-29 on bmmc; bit-identical flag 1.0). umapx parallel differs between runs
+  (Procrustes 0.13-0.22 on brain10k, 0.05-0.09 on bmmc).
+- Agreement with umap-learn (Procrustes, mean of 9 pairs): brain10k det 0.170 (baseline learn-seeded seed-vs-seed
+  0.089..0.177, within), par 0.131 (within); bmmc det 0.041, par 0.063 (baseline 0.004..0.017; outside it, as in
+  every earlier run, see "SGD quality investigation": umap-learn's own spread from one init is 0.005-0.129).
+- umapx stage times (deterministic, brain10k, seeds 0-2): graph 0.05-0.06 s, init 0.22-0.32 s, SGD 1.49-1.65 s; bmmc:
+  graph 0.12 s, init 0.22-0.26 s, SGD 2.48-2.63 s. Curve parameters at min_dist 0.1: a 1.57694, b 0.89506, 200 epochs.
+- min_dist 0.4 / 0.8 on brain10k: umapx a, b equal umap-learn's (relative difference 8e-8 / 1.8e-7 and 4.8e-6 / 2.2e-6;
+  0.766874/1.222564 and 0.23206/1.68124); patched umap-rs uses a=1.2964, b=0.9806 and a=0.9313, b=0.9007; unpatched
+  umap-rs collapses (trust 0.71). umapx-det vs learn-seeded: min_dist 0.4 knn_pres 0.2170 / 0.2169, trust 0.9289 /
+  0.9286; min_dist 0.8 knn_pres 0.2050 / 0.2012, trust 0.9261 / 0.9209 (umapx first).
+- bmmc69k (69,243 cells, one run per tool, wall s): umapx-det 8.6, umapx-par 4.9, learn-unseeded 27.0, learn-seeded
+  59.7, rs-random 4.1, rs-pca 3.8 (previous: 6.8, 3.7, 25.7, 64.4, 4.0, 3.7). Quality at 69k was not part of this suite
+  (it only times); knn_overlap vs learn-seeded: det 0.309, par 0.335.
+- Peak RSS per process: see "Peak memory" below (umapx 2-4 MB / 1000 cells, umap-learn 10-42).
+
+**Time versus the previous run: umapx is slower on the small sets, and this was checked, not assumed.** Deterministic
+mode is 1.3 -> 1.87 s (brain10k, +44 %) and 2.1 -> 2.92 s (bmmc, +39 %), parallel 0.7 -> 1.21 s and 1.1 -> 1.43 s, in a
+suite run at load 14-21, while umap-learn's own times did not move (6.2 / 11.4 vs 6.35 / 11.66 s seeded). The old binary
+(commit 8accdf3, built into `$TMPDIR/cargo-target-umapx-refresh-old`) was therefore run interleaved with the new one on
+the same stored graphs, 16 threads, seed 0, load 14-25 (4 repeats, 3 for bmmc69k; min and the median of the repeats):
+
+| set, mode | old 8accdf3 min / median s | new 0787840 min / median s |
+|---|---|---|
+| brain10k det | 1.26 / 1.68 | 1.64 / 1.76 |
+| brain10k par | 0.83 / 0.96 | 0.74 / 1.03 |
+| bmmc det | 1.97 / 2.35 | 2.70 / 2.89 |
+| bmmc par | 1.20 / 1.45 | 1.22 / 1.29 |
+| bmmc69k det | 7.31 / 7.71 | 8.03 / 8.08 |
+| bmmc69k par | 4.92 / 4.95 | 4.10 / 4.63 |
+
+So on the same host in the same minutes the parallel mode is unchanged, and the deterministic mode costs +5 % (brain10k)
+to +23 % (bmmc) at the median (+5-10 % at 69k): the price of 20 instead of 16 rounds (documented in `src/sgd.rs`:
+"more rounds ... cost time"), below the 30 % threshold, and the rest of the gap to the old table (1.3 / 2.1 s) is load.
+At 100k to 1M the new build is faster than the old measurements (`docs/scaling.md`: 1M deterministic 126.5 -> 95.8 s)
+because of the multilevel init. Three more repeats of the three sets at load 30-38 (and again at 18-25) gave brain10k
+det 1.9-2.0 s, bmmc det 2.7-3.0 s, bmmc69k det 6.5-8.6 s, bmmc69k par 5.0-5.2 s: the same picture. The old table's
+0.7 / 1.1 s parallel figures were taken on a quieter host and cannot be reproduced at today's load with either binary.
+
+Memory: unchanged against the previous run, see "Peak memory" (refreshed table).
+
+## Previous final run on `main` 8accdf3 (HISTORIC: 16-round deterministic SGD, fast spectral init, 2026-12-14)
+
+Superseded by the refreshed section above (kept for comparison; "previous" column there). 836 s, same suite.
 
 | set | tool | knn_pres | trust | purity_label | in-tool s |
 |---|---|---|---|---|---|
@@ -40,17 +127,10 @@ fit; umap-rs own timer); wall times including umap-learn's import and JIT are 17
 | bmmc | learn-unseeded | 0.2331 | 0.9851 | 0.7927 | 2.6 |
 | bmmc | rs-pca (patched) | 0.2350 | 0.9848 | 0.7948 | 0.9 |
 
-- Both umapx modes are within umap-learn's seed-to-seed range on all quality metrics on both sets.
-- umapx deterministic: same seed gives a bit-identical layout on rerun and between 4 and 16 threads (Procrustes
-  1e-31 to 1e-30). umapx parallel differs between runs (Procrustes 0.01-0.20).
-- umapx stage times (deterministic, brain10k): graph 0.02 s, init 0.2 s, SGD 1.0-1.2 s.
-- min_dist 0.4 / 0.8 on brain10k: umapx a, b equal umap-learn's (0.766874/1.222564 and 0.23206/1.68124); patched
-  umap-rs uses a=1.2964, b=0.9806 and a=0.9313, b=0.9007; unpatched umap-rs collapses (trust 0.71).
-- bmmc69k (69,243 cells, one run per tool, wall s): umapx-det 6.8, umapx-par 3.7, learn-unseeded 25.7,
-  learn-seeded 64.4, rs-random 4.0, rs-pca 3.7.
-- Peak RSS per process: see "Peak memory" below (umapx 2-4 MB / 1000 cells, umap-learn 10-42).
+bmmc69k wall s: umapx-det 6.8, umapx-par 3.7, learn-unseeded 25.7, learn-seeded 64.4, rs-random 4.0, rs-pca 3.7.
+Both umapx modes were within umap-learn's range on all metrics then.
 
-## Quality (mean over 3 runs; run before the init speedup, after the `fix(sgd)` round-assignment change, see "SGD quality investigation")
+## Quality (HISTORIC: mean over 3 runs; run before the init speedup, after the `fix(sgd)` round-assignment change, see "SGD quality investigation")
 
 brain10k (n=10 043):
 
@@ -74,7 +154,7 @@ bmmc (n=19 999):
 | rs-random | 0.2352 | 0.9847 | 0.1120 | 0.7918 | 0.3997 |
 | rs-pca | 0.2353 | 0.9853 | 0.1774 | 0.7938 | 0.4248 |
 
-## Time (mean of 3, seconds)
+## Time (HISTORIC, first run; mean of 3, seconds)
 
 (First run, before the round-assignment fix. In the second run, on a more loaded host, umapx-det took 2.6 s on bmmc and 2.7 s
 on brain10k, umapx-par 1.7 s and 2.0 s; controlled SGD timings are in "SGD quality investigation".)
@@ -121,27 +201,41 @@ Checks (`python -I tools/peakmem.py --selftest`): an empty Python reads 8 MB; Py
 Run (about 10 min; seed 0, 16 threads, k=16, min_dist 0.1, umap-learn spectral init, umap-rs patched with pca init):
 
     CARGO_TARGET_DIR=$TMPDIR/cargo-target-umapx-mem cargo build --release --offline
-    NUMBA_CACHE_DIR=$TMPDIR/umaprs/numba-cache /scratch/local/nano/home/bioinfo/scdeeptools/.venv/bin/python -I tools/memory.py
+    NUMBA_CACHE_DIR=$TMPDIR/umaprs/numba-cache /scratch/local/nano/home/bioinfo/scdeeptools/.venv/bin/python -I tools/memory.py --bin <release umapx>
 
-Peak RSS in MB (two independent runs; per 1000 cells uses the mean):
+Refreshed run on `main` 0787840, 2026-12-15 (10.4 min; load average at the start 16.0 / 17.9 / 17.1, at the end 19.5 / 15.8 /
+16.0). Peak RSS in MB (two runs per cell; per 1000 cells uses the mean; "previous" = the 2026-12-14 run at 8accdf3, whose
+two runs follow in the next table):
 
-| dataset (cells) | tool | run 1 | run 2 | MB / 1000 cells |
-|---|---|---|---|---|
-| brain10k (10 043) | umapx-det | 35 | 35 | 3.5 |
-| brain10k | umapx-par | 27 | 22 | 2.4 |
-| brain10k | learn-seeded | 422 | 420 | 41.9 |
-| brain10k | learn-unseeded | 428 | 429 | 42.6 |
-| brain10k | rs-pca | 35 | 34 | 3.4 |
-| bmmc (19 999) | umapx-det | 65 | 71 | 3.4 |
-| bmmc | umapx-par | 39 | 40 | 2.0 |
-| bmmc | learn-seeded | 445 | 446 | 22.3 |
-| bmmc | learn-unseeded | 451 | 452 | 22.6 |
-| bmmc | rs-pca | 57 | 53 | 2.8 |
-| bmmc69k (69 243) | umapx-det | 241 | 250 | 3.5 |
-| bmmc69k | umapx-par | 147 | 147 | 2.1 |
-| bmmc69k | learn-seeded | 658 | 659 | 9.5 |
-| bmmc69k | learn-unseeded | 662 | 663 | 9.6 |
-| bmmc69k | rs-pca | 173 | 174 | 2.5 |
+| dataset (cells) | tool | run 1 | run 2 | MB / 1000 cells | previous MB / 1000 cells |
+|---|---|---|---|---|---|
+| brain10k (10 043) | umapx-det | 36 | 34 | 3.5 | 3.5 |
+| brain10k | umapx-par | 20 | 23 | 2.2 | 2.4 |
+| brain10k | learn-seeded | 420 | 424 | 42.0 | 41.9 |
+| brain10k | learn-unseeded | 425 | 427 | 42.4 | 42.6 |
+| brain10k | rs-pca | 34 | 36 | 3.5 | 3.4 |
+| bmmc (19 999) | umapx-det | 60 | 67 | 3.2 | 3.4 |
+| bmmc | umapx-par | 37 | 37 | 1.9 | 2.0 |
+| bmmc | learn-seeded | 446 | 446 | 22.3 | 22.3 |
+| bmmc | learn-unseeded | 452 | 451 | 22.6 | 22.6 |
+| bmmc | rs-pca | 57 | 58 | 2.9 | 2.8 |
+| bmmc69k (69 243) | umapx-det | 239 | 239 | 3.5 | 3.5 |
+| bmmc69k | umapx-par | 139 | 145 | 2.1 | 2.1 |
+| bmmc69k | learn-seeded | 661 | 656 | 9.5 | 9.5 |
+| bmmc69k | learn-unseeded | 663 | 662 | 9.6 | 9.6 |
+| bmmc69k | rs-pca | 172 | 174 | 2.5 | 2.5 |
+
+No change: umapx deterministic 3.2-3.5 MB / 1000 cells, parallel 1.9-2.2, umap-learn 400+ MB floor. Raw output:
+`$TMPDIR/umapx-refresh/mem.out`.
+
+Previous run (HISTORIC, 2026-12-14, 8accdf3), peak RSS in MB, two independent runs:
+
+| dataset (cells) | tool | run 1 | run 2 |
+|---|---|---|---|
+| brain10k | umapx-det / umapx-par | 35 / 27 | 35 / 22 |
+| bmmc | umapx-det / umapx-par | 65 / 39 | 71 / 40 |
+| bmmc69k | umapx-det / umapx-par | 241 / 147 | 250 / 147 |
+| bmmc69k | learn-seeded / learn-unseeded / rs-pca | 658 / 662 / 173 | 659 / 663 / 174 |
 
 Repeat spread: umap-learn within 1 MB; umapx and umap-rs within 5 % at 69k, a few MB (up to 20 % of 27-40 MB) on the
 small sets, where thread-local allocator arenas matter. umap-learn has a fixed floor of about 400 MB (interpreter, numba,
@@ -160,7 +254,7 @@ are below the SGD structures. The displacement buffers `dh`/`da` (16 B per edge,
 "large per-round buffers" and could be shared across rounds (one scratch of the largest round's size), and the
 `edges` vector could be released while the rounds are built (drop the 56 m double-count); together roughly 70 m bytes of the 112 m setup peak (estimate, not tried). `src/sgd.rs` was not changed.
 
-## Determinism
+## Determinism (HISTORIC table, 2026-12-14; the refreshed run reproduces it: 3e-30 and 1.3e-29, bit-identical)
 
 Procrustes disparity between runs with the same seed (0 = identical):
 
@@ -276,7 +370,7 @@ Reproduce: `cargo build --release --offline --examples` then, from `$TMPDIR/umap
 `CARGO_TARGET_DIR=$TMPDIR/cargo-target-umapx-sgdq cargo build --release --offline` then
 `python -I tools/regression.py --bin $TMPDIR/cargo-target-umapx-sgdq/release/umapx` (about 16 min).
 
-## Concerns
+## Concerns (HISTORIC, written at 16 rounds before the init speedup; 2026-12-15 status: the default is 20 rounds in two phases, the init is the fast one, memory unchanged, see the refreshed sections)
 
 1. Deterministic mode now costs about 1.6-2x the parallel mode's SGD time (16 rounds); fewer rounds trade quality for time.
    The seed-to-seed gap on bmmc (0.062 vs 0.013 Procrustes) is inherent: umap-learn itself spans 0.005-0.129 from one init.
