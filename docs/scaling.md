@@ -79,11 +79,109 @@ by threads (the solver caps its own pool at `min(threads, n / 1000, 32)`; the 64
 that cap raised to 128, not committed): 4 threads 145 s, 16: 40.7 s, 32: 32.3 s, 64: 24.9 s, 128: 30.2 s. Raising the cap
 is therefore worth at most 1.3x and was not done.
 
-Finding (not fixed, would change the fixture-tested solver output): the init tolerance `TOL = 1e-6` is much tighter than the
+Finding (as first written; superseded by "Faster spectral init" below, where 1e-4 is measured on the layout and rejected): the init tolerance `TOL = 1e-6` is much tighter than the
 SGD needs (umap-learn's ARPACK uses 1e-4 and starts the SGD from a noisy init anyway). With `TOL = 1e-4` (temporary build,
 not committed) the iterations at 1M drop 623 to 297 and the init from 40.7 s to 18.9 s; at 250k 233 to 135 and 3.15 s to
 1.7 s. Layout quality with the looser init was not measured. This is the most effective change for the 250k to 1M range;
 it needs the regression suite to decide.
+
+## Faster spectral init (branch `perf-init-scale`; addresses finding 1)
+
+Graphs (largest connected component) of at least 100 000 vertices now start LOBPCG from a multilevel guess and stop at
+a residual of 1e-5 instead of 1e-6; smaller graphs take the old path unchanged (fixture tests, brain10k k16/k12,
+bmmc 20k and bmmc69k print the same errors to the last digit as before: `tests/init.rs`, ignored tests with
+`UMAPX_GRAPH_DIR` / `UMAPX_TAGS`).
+
+What changed (`src/lobpcg.rs`, `src/init.rs`):
+
+* **Multilevel start** (`aggregate`, `coarsen`): plain aggregation (a free vertex, in index order, takes its up to 11
+  strongest free neighbours; leftovers join their strongest neighbour; serial, about 12 vertices per aggregate), Galerkin
+  coarse graph `D_c^-1/2 P^T A P D_c^-1/2` built in parallel in fixed row blocks (every row is summed by one thread in a
+  fixed order), repeated until at most 4000 vertices (1M: 999 984 to 108 783 to 18 437 to 2 310, 0.2-0.3 s). LOBPCG runs
+  on each level from the prolongated block (`y_f = sd_f y_c[agg] / sd_c[agg]`, `sd = sqrt(degree)`), to residual 1e-4 or
+  at most 150 iterations (the coarsest from a random block). The fine solve then needs 51 / 58 / 74 / 96 iterations
+  (100k / 250k / 500k / 1M) instead of 187 / 233 / 376 / 623; the coarse levels cost 0.2-0.7 s at 1M. With the old 1e-6
+  tolerance the multilevel start alone gives 110 iterations at 250k and 219 at 1M (1M: 11 s against 33-46 s).
+* **Tolerance 1e-5** for these graphs (accuracy and layout evidence below; 1e-4 is rejected).
+* The matrix is still `f64`; `f32` values and a block width `dim + 2 .. dim + 3` were tried and rejected (no measurable
+  time gain, host too loaded to resolve below 10 %; narrower blocks need more iterations: 96 / 82 / 70 at 250k for
+  width 4 / 5 / 6).
+* `init.rs`: the thread cap rises from 32 to 64 for n >= 500 000 (1M: 5.1 s instead of 6.2 s, twice); the component
+  subgraph copy (1.06 s serial at 1M, which is the multi-component case: 999 984 + 16 cells) is parallel (0.03 s); the
+  normalised weights are filled in parallel.
+* Determinism: nothing depends on the thread count (fixed row blocks, serial aggregation, per-row sorted merges).
+  1M cells, 4 / 16 / 128 threads: byte-identical embeddings (md5 `e9fb49c9...`); `tests/init.rs`
+  `large_graph_is_thread_count_independent_and_converged` (100 000 vertices, 1 / 4 / 16 threads) and the unit tests in
+  `src/lobpcg.rs` cover it.
+
+Init time (`spectral_init`, dim 2, seed 0, `examples/init_scale.rs`; the pool is capped at min(threads, n / 1000, 32 or
+64); host shared, load 60-110, so base and new binaries were run interleaved and the table gives the median of the
+runs, range in brackets):
+
+| cells | before s | after s | speed-up | fine iterations before / after |
+|---|---|---|---|---|
+| 100k | 1.05 (0.98-1.10; one run 3.5) | 0.41 (0.37-0.53) | 2.6x | 187 / 51 |
+| 250k | 2.69 (2.35-2.92) | 0.91 (0.82-0.94; one run 2.8) | 3.0x | 233 / 58 |
+| 500k | 8.1 (7.9-8.4) | 1.9 (1.7-1.95; one run 3.0) | 4.2x | 376 / 74 |
+| 1M | 41 (31.6-50.1, 4 runs) | 6.7 (6.6-6.9, 4 runs) | 6.1x | 623 / 96 |
+
+1M by thread count (new): 4 threads 22.8 s (was 145 s), 16 threads 7.1 s (was 40.7 s), 128 cores available (pool of 64)
+4.2 s. Counted by stage at 1M (128 cores): connected components 0.33 s (serial DFS), coarsening 0.2-0.3 s, coarse levels
+about 0.5 s, fine solve 5.0 s (96 iterations, 0.05 s each).
+
+Accuracy against a tight solve (tolerance 1e-8: 100k 1027 iterations, 250k 2 216, 1M stopped by the 5 000 iteration
+limit at residual 2.4e-8), largest component, columns sign-aligned: relative L2 error per column, and the sine of the
+largest principal angle between the 2-D column spaces:
+
+| cells | before (1e-6) | after (1e-5 + multilevel) | multilevel only, 1e-6 | multilevel, 1e-4 |
+|---|---|---|---|---|
+| 100k | 1.0e-4 / 1.2e-4 (sin 1.2e-4) | 4.1e-4 / 3.5e-4 (5.2e-4) | - | 3.9e-3 / 5.7e-3 (5.3e-3), plain solver at 1e-4 |
+| 250k | 2.6e-4 / 1.8e-4 (2.7e-4) | 7.0e-4 / 6.8e-4 (8.7e-4) | 2.2e-4 / 2.3e-4 (2.9e-4) | 1.2e-2 / 8.1e-3 (1.3e-2) |
+| 1M | 8.5e-4 / 5.4e-4 (9.6e-4) | 2.9e-3 / 3.0e-3 (3.1e-3) | 4.6e-4 / 6.4e-4 (6.6e-4) | 7.5e-2 / 5.6e-2 (6.2e-2) |
+
+The error of a residual tolerance is about residual / gap, so
+it grows with n at a fixed tolerance. The two wanted eigenvalues of `L = I - M` are 3.2e-4 / 3.5e-4 (100k), 1.8e-4 /
+1.9e-4 (250k) and 3.8e-5 / 4.1e-5 (1M; `UMAPX_INIT_TRACE=1` prints them), within 8 % of each other, which is why the
+eigenvectors are so sensitive. umap-learn's ARPACK `tol = 1e-4` is relative to the eigenvalue (scipy `eigsh`: the
+stopping test is on the Ritz estimate `<= tol * |lambda|`, quoted from memory, not re-checked), which for these `lambda`
+means a residual of about 4e-9 at 1M: the earlier remark that "umap-learn also uses 1e-4" does not justify an absolute
+1e-4 here.
+
+Downstream layout (umapx deterministic SGD, 200 epochs, 16 threads, from the given init, plus `1e-4` noise; synthetic
+data, so self-consistency only: `knn_pres` over the first 200k cells, `trust` k = 15 over 2000 random query cells,
+Procrustes disparity against the layout from the tight init with the same SGD seed). "ml 1e-5" etc. are the multilevel start
+at that tolerance (an earlier setting of the coarse levels: tolerance 1e-3, 60 iterations; the final settings change the
+start, not the tolerance or the accuracy: see the accuracy row above); "before" = old path at 1e-6.
+
+| cells, SGD seed | init | knn_pres | trust | Procrustes vs tight |
+|---|---|---|---|---|
+| 250k, 0 | tight | 0.3215 | 0.9929 | - |
+| 250k, 0 | before (1e-6) | 0.3224 | 0.9930 | 0.006 |
+| 250k, 0 | ml 1e-6 | 0.3205 | 0.9929 | 0.013 |
+| 250k, 0 | ml 1e-5 | 0.3224 | 0.9931 | 0.008 |
+| 250k, 0 | ml 1e-4 | 0.3215 | 0.9927 | 0.100 |
+| 250k, 1 | tight / ml 1e-6 / ml 1e-5 / ml 1e-4 | 0.3202 / 0.3215 / 0.3219 / 0.3230 | 0.9925 / 0.9927 / 0.9931 / 0.9922 | - / 0.010 / 0.013 / 0.092 |
+| 1M, 0 | tight | 0.5204 | 0.9859 | - |
+| 1M, 0 | before (1e-6) | 0.5218 | 0.9877 | 0.077 |
+| 1M, 0 | ml 1e-6 | 0.5221 | 0.9882 | 0.078 |
+| 1M, 0 | ml 1e-5 | 0.5212 | 0.9880 | 0.080 |
+| 1M, 0 | ml 1e-4 | 0.5211 | 0.9911 | 0.266 |
+| 1M, 1 | tight / ml 1e-6 / ml 1e-5 | 0.5208 / 0.5210 / 0.5209 | 0.9861 / 0.9869 / 0.9873 | - / 0.079 / 0.083 |
+
+Seed noise of the SGD alone (same init, seeds 0 and 1): Procrustes 0.014-0.035 at 250k, 0.110-0.114 at 1M; the
+differences of 1e-6 and 1e-5 inits are inside it (0.008-0.013 at 250k, 0.077-0.083 at 1M, the old path already differs from the tight init by 0.077) and the
+metrics move by at most 0.002 (`knn_pres`) / 0.002 (`trust`, the tight init is the lowest at 1M). The 1e-4 init, by contrast, lands in a
+different global arrangement (Procrustes 0.09-0.10 at 250k, 0.27 at 1M, above the seed noise; at 1M ml 1e-4 vs before 0.28),
+so `1e-4` is rejected although it halves the iterations again. Check with the committed settings (coarse levels 1e-4 /
+150 iterations, tolerance 1e-5, seed 0): 250k `knn_pres` 0.3215, `trust` 0.9928, Procrustes vs tight 0.012; 1M 0.5212 /
+0.9875, Procrustes 0.084 (tight: 0.3215 / 0.9929 and 0.5204 / 0.9859).
+
+Rejected or not done: absolute tolerance 1e-4 (layout differs, see above); f32 matrix values; narrower blocks;
+Chebyshev / power smoothing of the prolongated block (a scipy LOBPCG prototype on 100k, 2 / 5 / 10 smoothing steps: fine
+iterations 64 to 62 / 61 / 58, under 10 %); locking converged vectors and a cheaper deflation (not tried: the criterion
+already looks at the 2 wanted vectors only, and the trivial vector is one `gram` per refresh); raising the thread cap
+beyond 64 (the earlier table above: 128 threads were slower than 64). The serial DFS for the components (0.33 s at 1M) is
+now the largest cost outside the solver.
 
 ## Determinism at scale
 
@@ -146,7 +244,8 @@ extrapolation is 10-30 min and tens of GB).
 
 1. Spectral init grows as n^1.55: 1.2 s (100k) to 42.8 s (1M), a third of the deterministic total (half of the parallel total) at 1M; the iteration count grows
    as n^0.6. A looser tolerance (1e-4) halves it (measured iterations and times above), more threads help only to about 64.
-   Not changed.
+   Fixed on branch `perf-init-scale` (multilevel start, tolerance 1e-5 from 100k cells, see "Faster spectral init"): 1M
+   6.7 s instead of 41 s; 1e-4 turned out to change the layout and was not adopted.
 2. Deterministic quality falls below parallel above 250k on the synthetic data (knn_pres -0.017, trust -0.004 at 1M); more
    rounds do not help. Not explained, not fixed; check on a real data set above 100k when one exists.
 3. Deterministic mode costs 1.6x the memory and, at 16 threads, 1.1-1.7x the time of parallel mode (best runs) (SGD 80 s against 53 s at 1M; the

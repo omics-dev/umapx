@@ -24,6 +24,7 @@ use crate::graph::Csr;
 use faer::Mat;
 use rand::{Rng, SeedableRng};
 use rand_chacha::ChaCha8Rng;
+use rayon::prelude::*;
 
 /// Graphs smaller than this use the dense eigensolver.
 pub const DENSE_MAX: usize = 2048;
@@ -103,7 +104,11 @@ pub fn try_spectral_init(graph: &Csr, n_components: usize, seed: u64) -> Result<
     if n_components == 0 {
         return Err(InitError::BadInput("n_components is 0".into()));
     }
+    let t = std::time::Instant::now();
     let (nc, labels) = connected_components(graph);
+    if std::env::var_os("UMAPX_INIT_TRACE").is_some() {
+        eprintln!("umapx init: connected components {:.3} s", t.elapsed().as_secs_f64());
+    }
     if nc > 1 {
         return multi_component_layout(graph, nc, &labels, n_components, seed, None);
     }
@@ -156,6 +161,7 @@ fn multi_component_layout(graph: &Csr, nc: usize, labels: &[u32], dim: usize, se
             meta
         }
     };
+    let ts = std::time::Instant::now();
     let mut members: Vec<Vec<usize>> = vec![Vec::new(); nc];
     for (v, &l) in labels.iter().enumerate() {
         members[l as usize].push(v);
@@ -187,15 +193,36 @@ fn multi_component_layout(graph: &Csr, nc: usize, labels: &[u32], dim: usize, se
         }
         let mut indptr = Vec::with_capacity(m + 1);
         indptr.push(0usize);
-        let (mut indices, mut data) = (Vec::new(), Vec::new());
         for &v in nodes {
-            for p in graph.indptr[v]..graph.indptr[v + 1] {
-                indices.push(local[graph.indices[p] as usize] as u32);
-                data.push(graph.data[p]);
-            }
-            indptr.push(indices.len());
+            indptr.push(indptr[indptr.len() - 1] + graph.indptr[v + 1] - graph.indptr[v]);
         }
+        let (mut indices, mut data) = (vec![0u32; indptr[m]], vec![0.0f32; indptr[m]]);
+        // rows in blocks, copied in parallel (a pure per-entry mapping: any split gives the same arrays)
+        const BLOCK: usize = 4096;
+        let mut blocks = Vec::with_capacity(m / BLOCK + 1);
+        let (mut ri, mut rd) = (&mut indices[..], &mut data[..]);
+        for a in (0..m).step_by(BLOCK) {
+            let len = indptr[(a + BLOCK).min(m)] - indptr[a];
+            let (hi, ti) = ri.split_at_mut(len);
+            let (hd, td) = rd.split_at_mut(len);
+            blocks.push((a, hi, hd));
+            ri = ti;
+            rd = td;
+        }
+        blocks.into_par_iter().for_each(|(a, bi, bd)| {
+            let mut o = 0;
+            for &v in &nodes[a..(a + BLOCK).min(m)] {
+                for p in graph.indptr[v]..graph.indptr[v + 1] {
+                    bi[o] = local[graph.indices[p] as usize] as u32;
+                    bd[o] = graph.data[p];
+                    o += 1;
+                }
+            }
+        });
         let sub = Csr { n: m, indptr, indices, data };
+        if std::env::var_os("UMAPX_INIT_TRACE").is_some() {
+            eprintln!("umapx init: subgraph {c} built at {:.3} s", ts.elapsed().as_secs_f64());
+        }
         let emb = connected_layout(&sub, dim, seed.wrapping_add(c as u64 + 1))?;
         let expansion = data_range / emb.iter().fold(0.0f64, |a, &x| a.max(x.abs()));
         for (i, &v) in nodes.iter().enumerate() {
@@ -220,6 +247,9 @@ fn connected_layout(graph: &Csr, dim: usize, seed: u64) -> Result<Vec<f64>, Init
         return Err(InitError::ZeroDegree);
     }
     let isd: Vec<f64> = deg.iter().map(|d| 1.0 / d.sqrt()).collect();
+    if std::env::var_os("UMAPX_INIT_TRACE").is_some() {
+        eprintln!("umapx init: degrees of {n} vertices done");
+    }
     if n < DENSE_MAX {
         let mut l = vec![0.0f64; n * n];
         for i in 0..n {
@@ -234,7 +264,9 @@ fn connected_layout(graph: &Csr, dim: usize, seed: u64) -> Result<Vec<f64>, Init
     }
     // the kernels are small (a few flops per row): more than about one thread per 1000 rows (and than 32 in all)
     // only adds synchronisation overhead (measured at n = 10k, 20k and 69k)
-    let threads = rayon::current_num_threads().min((n / 1000).clamp(1, 32));
+    // (the cap rises to 64 from 500k rows: at 1M rows 64 threads were 1.2x faster than 32, measured)
+    let cap = if n >= 500_000 { 64 } else { 32 };
+    let threads = rayon::current_num_threads().min((n / 1000).clamp(1, cap));
     match rayon::ThreadPoolBuilder::new().num_threads(threads).build() {
         Ok(pool) => pool.install(|| crate::lobpcg::layout(graph, &isd, &deg, dim, seed)),
         Err(_) => crate::lobpcg::layout(graph, &isd, &deg, dim, seed),

@@ -265,3 +265,36 @@ fn brain10k_matches_umap_learn() {
         assert_eq!(a, b);
     }
 }
+
+/// Residual of `L v = (1 - theta) v` and overlap with the trivial eigenvector for column `c` of an `n x dim` embedding.
+fn column_residual(g: &Csr, a: &[f32], dim: usize, c: usize) -> (f64, f64) {
+    let deg: Vec<f64> = (0..g.n).map(|i| g.row(i).1.iter().map(|&x| x as f64).sum()).collect();
+    let v: Vec<f64> = (0..g.n).map(|i| a[i * dim + c] as f64).collect();
+    let mv: Vec<f64> = (0..g.n)
+        .map(|i| {
+            let (cols, w) = g.row(i);
+            cols.iter().zip(w).map(|(&j, &x)| x as f64 / (deg[i] * deg[j as usize]).sqrt() * v[j as usize]).sum()
+        })
+        .collect();
+    let norm = v.iter().map(|x| x * x).sum::<f64>().sqrt();
+    let theta = v.iter().zip(&mv).map(|(x, y)| x * y).sum::<f64>() / (norm * norm);
+    let res = v.iter().zip(&mv).map(|(x, y)| (y - theta * x).powi(2)).sum::<f64>().sqrt() / norm;
+    let ortho = v.iter().zip(&deg).map(|(x, d)| x * d.sqrt()).sum::<f64>().abs() / norm / deg.iter().sum::<f64>().sqrt();
+    (res, ortho)
+}
+
+/// 100 000 vertices: the multilevel start (graphs from `MULTILEVEL_MIN` = 100 000 vertices) and its looser tolerance.
+#[test]
+fn large_graph_is_thread_count_independent_and_converged() {
+    let g = big_graph(100_000);
+    assert_eq!(connected_components(&g).0, 1);
+    let run = |t: usize| rayon::ThreadPoolBuilder::new().num_threads(t).build().unwrap().install(|| spectral_init(&g, 2, 5));
+    let a = run(4);
+    assert_eq!(a, run(1));
+    assert_eq!(a, run(16));
+    for c in 0..2 {
+        let (res, ortho) = column_residual(&g, &a, 2, c);
+        println!("large col {c}: residual {res:e} overlap with trivial {ortho:e}");
+        assert!(res < 2e-5 && ortho < 1e-5, "col {c}: residual {res}, overlap {ortho}");
+    }
+}
