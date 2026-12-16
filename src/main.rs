@@ -21,7 +21,16 @@ enum InitArg {
 
 /// UMAP layout (2-D by default) from a kNN graph with each cell first in its own row (scanpy / cellNeighbors order).
 #[derive(Parser)]
-#[command(version, about)]
+#[command(
+    version,
+    about,
+    after_help = "OUTPUT:\n  \
+  The layout is written to --output as float32 .npy. One JSON line with timings goes to stdout.\n  \
+  Cells with no neighbours other than themselves (isolated) get NaN rows; a warning goes to stderr.\n  \
+  Bad input (shape mismatch, invalid kNN indices, bad options) prints an error to stderr and exits non-zero.\n\n\
+EXAMPLE:\n  \
+  umapx --knn-idx knn_idx.npy --knn-dist knn_dist.npy -o layout.npy --seed 0 --mode deterministic"
+)]
 struct Cli {
     /// kNN indices, n x k, int32/uint32/int64, C order, self first
     #[arg(long)]
@@ -38,8 +47,10 @@ struct Cli {
     /// Output layout, n x n-components float32 .npy
     #[arg(short, long)]
     output: PathBuf,
+    /// Minimum distance between embedded points; smaller packs clusters tighter
     #[arg(long, default_value_t = 0.1)]
     min_dist: f64,
+    /// Scale of the embedded points; with --min-dist sets the curve (a, b)
     #[arg(long, default_value_t = 1.0)]
     spread: f64,
     /// Curve parameter a (give with --b); default: fitted from min-dist and spread
@@ -51,10 +62,13 @@ struct Cli {
     /// Default: 500 up to 10 000 cells, 200 above
     #[arg(long)]
     epochs: Option<usize>,
+    /// Random seed (same seed and mode: same layout)
     #[arg(long, default_value_t = 0)]
     seed: u64,
+    /// deterministic: identical output on any thread count; parallel: fastest, output differs between runs
     #[arg(long, value_enum, default_value = "deterministic")]
     mode: ModeArg,
+    /// Starting layout when --init is not given: spectral (Laplacian eigenvectors) or random
     #[arg(long, value_enum, default_value = "spectral")]
     init_kind: InitArg,
     /// Size of the rayon global pool (default: all cores)
